@@ -1041,18 +1041,13 @@ local function update_selection_display()
   end
 end
 
--- Toggle selection on current line
+-- Toggle selection of the change at cursor (header, description or file line)
 local function toggle_selection_at_cursor()
-  local line = vim.api.nvim_get_current_line()
-  local change_id = jj.extract_change_id(line)
-
-  if change_id then
+  M.with_change_at_cursor(function(change_id)
     toggle_selection(change_id)
     update_selection_display()
     jump_to_next_change()
-  else
-    vim.notify("Could not find change ID on current line", vim.log.levels.WARN)
-  end
+  end)
 end
 
 --------------------------------------------------------------------------------
