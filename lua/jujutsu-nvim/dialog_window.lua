@@ -68,7 +68,7 @@ M.show_floating_options = function(opts)
     vim.keymap.set('n', option.key, function()
       popup.close()
       opts.on_select(option)
-    end, { buffer = popup.buf, silent = true })
+    end, { buffer = popup.buf, silent = true, nowait = true })
   end
 end
 

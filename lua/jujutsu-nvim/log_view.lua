@@ -4,7 +4,8 @@
 --   * Parse `jj log -s` output into per-commit blocks (header / description / files).
 --   * Maintain an `expanded` set keyed by change_id; file lines render only for expanded commits.
 --   * Maintain a line -> { block_idx, kind, file_idx } mapping for cursor-based actions.
---   * Provide actions: toggle expansion, open file diff (vsplit), open file content (hsplit).
+--   * Provide actions: toggle expansion, open file diff (vsplit), open file content
+--     (existing window, split, vsplit or tab).
 --
 -- The render pipeline plugs into terminal_buffer.run_command_in_plain_buffer via the
 -- process_output hook: raw parsed lines + ANSI spans come in, filtered lines/spans go out.
@@ -29,7 +30,6 @@ local render = {
 -- Split windows reused across invocations
 local diff_left_win = nil
 local diff_right_win = nil
-local file_split_win = nil
 local workspace_root = nil
 
 local function get_workspace_root()
@@ -50,7 +50,6 @@ M.reset = function()
   render.line_meta = {}
   diff_left_win = nil
   diff_right_win = nil
-  file_split_win = nil
   workspace_root = nil
 end
 
@@ -393,15 +392,71 @@ local function ensure_diff_windows(log_win)
   return diff_left_win, diff_right_win
 end
 
-local function ensure_file_window(log_win)
-  if file_split_win and vim.api.nvim_win_is_valid(file_split_win) then
-    return file_split_win
+-- Windows a file may be opened in: normal editing windows, plus ones already
+-- showing a revision snapshot we opened earlier.
+local function is_file_window(win, log_win)
+  if win == log_win or win == diff_left_win or win == diff_right_win then return false end
+  if vim.api.nvim_win_get_config(win).relative ~= "" then return false end
+  local buf = vim.api.nvim_win_get_buf(win)
+  return vim.bo[buf].buftype == "" or vim.b[buf].jj_file_origin ~= nil
+end
+
+-- Quickfix-style target: the window the user came from, else the first
+-- (top-left) editing window of the log's tabpage.
+local function find_file_window(log_win)
+  local prev = vim.api.nvim_win_call(log_win, function()
+    local nr = vim.fn.winnr("#")
+    return nr > 0 and vim.fn.win_getid(nr) or nil
+  end)
+  if prev and is_file_window(prev, log_win) then return prev end
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(vim.api.nvim_win_get_tabpage(log_win))) do
+    if is_file_window(win, log_win) then return win end
   end
-  vim.api.nvim_set_current_win(log_win)
-  vim.cmd("rightbelow new")
-  file_split_win = vim.api.nvim_get_current_win()
-  restore_number_options(file_split_win)
-  return file_split_win
+  return nil
+end
+
+--- Shows `buf` according to `target` and focuses it.
+--- @param target "window"|"split"|"vsplit"|"tab"
+--- @return number win
+--- @return { created: boolean, prev_buf: number? } origin How the window came to show
+---   `buf`: a window we created, or a reused one and the buffer it showed before.
+local function show_file_buffer(log_win, buf, target)
+  local win
+  if target == "tab" then
+    vim.cmd("tabnew")
+    vim.bo.bufhidden = "wipe"
+    win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win, buf)
+  else
+    local existing = find_file_window(log_win)
+    if existing and target == "window" then
+      local old_buf = vim.api.nvim_win_get_buf(existing)
+      -- Replacing a snapshot: keep pointing at the buffer the user had there.
+      local origin = vim.b[old_buf].jj_file_origin or { created = false, prev_buf = old_buf }
+      vim.api.nvim_win_set_buf(existing, buf)
+      vim.api.nvim_set_current_win(existing)
+      return existing, origin
+    elseif target == "vsplit" then
+      win = vim.api.nvim_open_win(buf, true, { win = log_win, split = "right" })
+    elseif existing then
+      -- Directly above the log, taking half of the editing area: splitting
+      -- the log would otherwise halve the log itself.
+      local log_height = vim.api.nvim_win_get_height(log_win)
+      local existing_height = vim.api.nvim_win_get_height(existing)
+      win = vim.api.nvim_open_win(buf, true, { win = log_win, split = "above" })
+      -- Fix the outer two; the new window gets what is left in between.
+      vim.api.nvim_win_set_height(existing, math.floor(existing_height / 2))
+      vim.api.nvim_win_set_height(log_win, log_height)
+    else
+      -- Log is the only window: restore the "editor above, log below" layout.
+      win = vim.api.nvim_open_win(buf, true, { win = log_win, split = "above" })
+      vim.api.nvim_win_set_height(log_win, math.floor(vim.o.lines * 0.4))
+    end
+  end
+  restore_number_options(win)
+  -- Re-apply after buffer-attach autocmds may have reset options.
+  vim.schedule(function() restore_number_options(win) end)
+  return win, { created = true }
 end
 
 local function close_diff_windows(log_win)
@@ -413,16 +468,6 @@ local function close_diff_windows(log_win)
   end
   diff_left_win = nil
   diff_right_win = nil
-  if log_win and vim.api.nvim_win_is_valid(log_win) then
-    vim.api.nvim_set_current_win(log_win)
-  end
-end
-
-local function close_file_split(log_win)
-  if file_split_win and vim.api.nvim_win_is_valid(file_split_win) then
-    pcall(vim.api.nvim_win_close, file_split_win, false)
-  end
-  file_split_win = nil
   if log_win and vim.api.nvim_win_is_valid(log_win) then
     vim.api.nvim_set_current_win(log_win)
   end
@@ -505,7 +550,13 @@ M.open_diff_at_cursor = function(log_win)
   end)
 end
 
-M.open_file_at_cursor = function(log_win)
+--- @class OpenFileOpts
+--- @field source "revision"|"working_copy" File content as of the change, or the file on disk
+--- @field target "window"|"split"|"vsplit"|"tab" Where to show it
+
+--- @param log_win number
+--- @param opts OpenFileOpts
+M.open_file_at_cursor = function(log_win, opts)
   local file_info, block = M.get_file_at_cursor(log_win)
   if not file_info or not block then
     vim.notify("Cursor not on a file line", vim.log.levels.WARN)
@@ -514,25 +565,48 @@ M.open_file_at_cursor = function(log_win)
 
   local path = file_info.new_path or file_info.path
   local rev = block.change_id
-  local is_wc = block.is_working_copy
 
-  local win = ensure_file_window(log_win)
-  vim.api.nvim_set_current_win(win)
-
-  if is_wc then
+  if opts.source == "working_copy" or block.is_working_copy then
     local abs_path = get_workspace_root() .. "/" .. path
-    vim.cmd("edit " .. vim.fn.fnameescape(abs_path))
-  else
-    local buf = make_scratch_buffer("[" .. rev .. "] " .. path, detect_filetype(path))
-    vim.api.nvim_win_set_buf(win, buf)
-    fetch_file_content(rev, path, function(content)
-      set_buf_lines(buf, content)
-    end)
+    if not vim.uv.fs_stat(abs_path) then
+      vim.notify(path .. " does not exist in the working copy", vim.log.levels.WARN)
+      return
+    end
+    local buf = vim.fn.bufadd(abs_path)
+    vim.bo[buf].buflisted = true
+    show_file_buffer(log_win, buf, opts.target)
+    return
   end
 
-  -- Re-apply after `:edit`/buffer-attach autocmds may have reset options.
-  vim.schedule(function() restore_number_options(win) end)
-  bind_close_q(win, function() close_file_split(log_win) end)
+  if file_info.status == "D" then
+    vim.notify(path .. " was deleted in " .. rev, vim.log.levels.WARN)
+    return
+  end
+
+  local name = "[" .. rev .. "] " .. path
+  local buf = make_scratch_buffer(name, detect_filetype(path))
+  local _, origin = show_file_buffer(log_win, buf, opts.target)
+  -- Naming fails while a snapshot of the same file exists; the one we just
+  -- replaced in a reused window is wiped by now.
+  pcall(vim.api.nvim_buf_set_name, buf, name)
+  vim.b[buf].jj_file_origin = origin
+  fetch_file_content(rev, path, function(content)
+    set_buf_lines(buf, content)
+  end)
+
+  -- `q` on a snapshot undoes the open: close a window we created, or give a
+  -- reused window its previous buffer back.
+  vim.keymap.set("n", "q", function()
+    local win = vim.api.nvim_get_current_win()
+    if origin.prev_buf and vim.api.nvim_buf_is_valid(origin.prev_buf) then
+      vim.api.nvim_win_set_buf(win, origin.prev_buf)
+    else
+      pcall(vim.api.nvim_win_close, win, false)
+    end
+    if vim.api.nvim_win_is_valid(log_win) then
+      vim.api.nvim_set_current_win(log_win)
+    end
+  end, { buffer = buf, silent = true, desc = "JJ: Close file snapshot" })
 end
 
 return M

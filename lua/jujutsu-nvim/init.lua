@@ -60,7 +60,10 @@ local default_config = {
     R = { cmd = "refresh", desc = "Refresh log view" },
     ["<CR>"] = { cmd = "open_diff", desc = "Open diff (commit or file)" },
     ["<Tab>"] = { cmd = "toggle_inline_files", desc = "Toggle changed files for this commit" },
-    ["o"] = { cmd = "open_file_at_cursor", desc = "Open file under cursor in split" },
+    ["o"] = { cmd = "open_file_at_cursor", desc = "Open working-copy file under cursor" },
+    gf = { cmd = "open_file_at_revision", desc = "Open file under cursor as of its change" },
+    gF = { cmd = "open_file_menu", desc = "Open file menu (window/split/tab, revision or working copy)" },
+    O = { cmd = "open_file_menu", desc = "Open file menu (window/split/tab, revision or working copy)" },
     v = { cmd = "switch_diff_viewer", desc = "Switch diff viewer preset" },
     G = { cmd = "show_global_flags", desc = "Toggle global flags", nowait = true },
     l = { cmd = "set_revset", desc = "Set custom revset" },
@@ -1124,6 +1127,50 @@ local function run_in_jj_log_window(args, title, setup_keymaps_fn, on_content_lo
   })
 end
 
+local function open_file_menu_impl(file_info, block, use_working_copy)
+  local options = {
+    { key = 'f', label = 'Open in window', value = 'window' },
+    { key = 's', label = 'Open in split', value = 'split' },
+    { key = 'v', label = 'Open in vertical split', value = 'vsplit' },
+    { key = 't', label = 'Open in new tab', value = 'tab' },
+  }
+  -- The working copy change has no separate snapshot: always the file on disk.
+  if not block.is_working_copy then
+    table.insert(options, {
+      key = 'w',
+      label = use_working_copy and "✓ working copy version" or "  working copy version",
+      value = 'toggle_working_copy',
+      hl_group = use_working_copy and "JJFlagEnabled" or "JJFlagDisabled",
+    })
+  end
+
+  local version = (use_working_copy or block.is_working_copy)
+    and "working copy" or ("revision " .. block.change_id)
+  dialog_window.show_floating_options({
+    prompt = string.format("Open %s (%s):", file_info.new_path or file_info.path, version),
+    options = options,
+    on_select = function(option)
+      if option.value == 'toggle_working_copy' then
+        open_file_menu_impl(file_info, block, not use_working_copy)
+      else
+        log_view.open_file_at_cursor(M.state.log_window, {
+          source = use_working_copy and "working_copy" or "revision",
+          target = option.value,
+        })
+      end
+    end,
+  })
+end
+
+local function open_file_menu()
+  local file_info, block = log_view.get_file_at_cursor(M.state.log_window)
+  if not file_info or not block then
+    vim.notify("Cursor not on a file line", vim.log.levels.WARN)
+    return
+  end
+  open_file_menu_impl(file_info, block, false)
+end
+
 --------------------------------------------------------------------------------
 -- Public API
 --------------------------------------------------------------------------------
@@ -1145,8 +1192,12 @@ local actions = {
     update_selection_display()
   end,
   ["open_file_at_cursor"] = function()
-    log_view.open_file_at_cursor(M.state.log_window)
+    log_view.open_file_at_cursor(M.state.log_window, { source = "working_copy", target = "window" })
   end,
+  ["open_file_at_revision"] = function()
+    log_view.open_file_at_cursor(M.state.log_window, { source = "revision", target = "window" })
+  end,
+  ["open_file_menu"] = open_file_menu,
   ["describe"] = function() M.with_change_at_cursor(describe) end,
   ["new_change"] = new_change,
   ["new_change_menu"] = new_change_menu,

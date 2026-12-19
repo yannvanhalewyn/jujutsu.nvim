@@ -113,6 +113,10 @@ Press `?` in the log view to see all available keybindings organized by category
 | `k` | Jump to previous change | Move to the previous change in the log |
 | `@` | Jump to current change | Move to the currently edited change in the log |
 | `<CR>` | Open diff viewer | Open diff viewer for change under cursor |
+| `<Tab>` | Toggle changed files | Expand/collapse the changed files of the change under cursor |
+| `o` | Open file | Open the working-copy file under cursor in the previous (or first) editing window |
+| `gf` | Open file at revision | Open the file under cursor as of its change, in the previous (or first) editing window |
+| `gF` / `O` | Open file menu | `f` window, `s` split, `v` vertical split, `t` tab, `w` toggle revision/working-copy version |
 
 #### Log Window
 
@@ -304,6 +308,10 @@ The following action names can be used as string values in your keymap (or as th
 | `switch_diff_viewer` | Switch between diff viewer presets |
 | `show_global_flags` | Show menu to toggle global jj flags |
 | `open_diff` | Open diff viewer for change |
+| `toggle_inline_files` | Expand/collapse changed files of a change |
+| `open_file_at_cursor` | Open working-copy file under cursor |
+| `open_file_at_revision` | Open file under cursor as of its change |
+| `open_file_menu` | Show open-file menu (window/split/tab, revision or working copy) |
 | `describe` | Edit change description |
 | `new_change` | Create new change |
 | `new_change_menu` | Show new change options menu |
