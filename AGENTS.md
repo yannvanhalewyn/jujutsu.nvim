@@ -13,7 +13,17 @@ This guide provides essential information for AI coding agents working on the ju
 ## Build, Lint, and Test Commands
 
 ### Testing
-This project currently has no automated test suite. Testing is done manually:
+Run the automated tests headless (needs `jj` and `git` on the PATH):
+
+```bash
+nvim --headless -l tests/run.lua
+```
+
+`tests/run.lua` loads every `tests/*_spec.lua`; each spec returns a table of
+test name → function. Shared helpers (`eq`, `in_temp_dir`) live in
+`tests/helpers.lua`, loaded with `require("helpers")`.
+
+Check UI behaviour manually as well:
 
 ```bash
 # Manual testing approach:
@@ -249,9 +259,10 @@ end)
 4. **Log view**: Terminal buffer with custom keymaps for operations
 5. **Operations**: Modify history via jj CLI, then refresh log view
 
-## Testing Guidelines (Manual)
+## Testing Guidelines
 
-When adding features:
+Add tests for new behaviour to a `tests/*_spec.lua`; tests touching jj run in a
+throwaway repo from `in_temp_dir`. Then, when adding features:
 1. Test in a real jj repository with multiple changes
 2. Verify log view displays correctly with colors
 3. Test keybindings don't conflict

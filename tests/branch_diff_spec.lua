@@ -1,9 +1,8 @@
 local branch_diff = require("jujutsu-nvim.branch_diff")
 local jj = require("jujutsu-nvim.jujutsu")
 
-local function eq(a, b)
-  assert(vim.deep_equal(a, b), string.format("expected %s, got %s", vim.inspect(b), vim.inspect(a)))
-end
+local helpers = require("helpers")
+local eq, in_temp_dir = helpers.eq, helpers.in_temp_dir
 
 local function labels(options)
   return vim.tbl_map(function(o) return o.label end, options)
@@ -56,19 +55,7 @@ end
 --- Runs `fn` inside a throwaway jj repo holding `main ← a ← b`, with a second
 --- head `c` on `main`. Passes the commit ids by name.
 local function in_repo(fn)
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p")
-  local prev = vim.fn.getcwd()
-  vim.fn.chdir(dir)
-  local function run(...)
-    local result = vim.system({ "jj", ... }, { text = true }):wait()
-    assert(result.code == 0, result.stderr)
-    return vim.trim(result.stdout)
-  end
-  local function sha(rev)
-    return run("log", "--no-graph", "-r", rev, "-T", "commit_id")
-  end
-  local ok, err = pcall(function()
+  in_temp_dir(function(run, sha)
     run("git", "init", ".")
     run("describe", "-m", "main")
     run("bookmark", "create", "main", "-r", "@")
@@ -85,34 +72,14 @@ local function in_repo(fn)
       c = sha("description(exact:'c\n')"),
     }, run)
   end)
-  vim.fn.chdir(prev)
-  vim.fn.delete(dir, "rf")
-  assert(ok, err)
 end
 
---- Runs `fn` in an empty temp dir; `fn` gets a jj runner, a commit id resolver and the dir.
-local function in_temp_dir(fn)
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p")
-  local prev = vim.fn.getcwd()
-  vim.fn.chdir(dir)
-  local function run(...)
-    local result = vim.system({ "jj", ... }, { text = true }):wait()
-    assert(result.code == 0, result.stderr)
-    return vim.trim(result.stdout)
-  end
-  local function sha(rev)
-    return run("log", "--no-graph", "-r", rev, "-T", "commit_id")
-  end
-  local ok, err = pcall(fn, run, sha, dir)
-  vim.fn.chdir(prev)
-  vim.fn.delete(dir, "rf")
-  assert(ok, err)
-end
-
+--- The targets opened, and a maker of a preset recording them
 local function capture_viewer()
   local targets = {}
-  return targets, function(target) table.insert(targets, target) end
+  return targets, function(needs_shas)
+    return { needs_shas = needs_shas, open = function(target) table.insert(targets, target) end }
+  end
 end
 
 --- A graph from `{ id = { parents, bookmarks } }`; ids are single letters, made
@@ -254,11 +221,11 @@ return {
       local cmds, orig_cmd = {}, vim.cmd
       vim.cmd = function(cmd) table.insert(cmds, cmd) end
       local ok, err = pcall(function()
-        for _, preset in ipairs({ { "difftastic", false }, { "diffview", true }, { "codediff", true } }) do
+        for _, preset in ipairs({ "difftastic", "diffview", "codediff" }) do
           branch_diff.read_context(nil, nil, function(ctx)
             with_pickers({ 1, 3 }, function()
               branch_diff.pick(ctx, function(branch, base)
-                branch_diff.open(branch.ref, base.ref, presets[preset[1]], preset[2])
+                branch_diff.open(branch.ref, base.ref, presets[preset])
               end)
             end)
           end)
@@ -268,7 +235,7 @@ return {
       assert(ok, err)
       eq(cmds, {
         "Difft fork_point(other | feat)..feat",
-        string.format("DiffviewOpen %s..%s", c.main, c.b),
+        string.format("DiffviewOpen %s...%s", c.main, c.b),
         string.format("CodeDiff %s %s", c.main, c.b),
       })
     end)
@@ -290,7 +257,7 @@ return {
     local branch = branch_diff.branch_options(ctx)[1]
     eq(labels(branch_diff.base_options(ctx, branch)), {
       "trunk()",
-      "wwwwwwww (@)  fedcba98  Wip",
+      "wwwwwwww  fedcba98  Wip",
       "kxqpmzry (current change)  1a2b3c4d  Add branch diff",
       "oooooooo  01234567  feat-1 feat-1@origin  (no description set)",
     })
@@ -341,8 +308,8 @@ return {
       end)
       eq(picked, { c.b, c.c })
       local targets, viewer = capture_viewer()
-      branch_diff.open(picked[1], picked[2], viewer, true)
-      branch_diff.open(picked[1], picked[2], viewer, false)
+      branch_diff.open(picked[1], picked[2], viewer(true))
+      branch_diff.open(picked[1], picked[2], viewer(false))
       local revset = string.format("fork_point(%s | %s)..%s", c.c, c.b, c.b)
       eq(targets, {
         { revset = revset, from_sha = c.main, to_sha = c.b },
@@ -379,7 +346,7 @@ return {
   ["the diff spans the branch from its fork point with the base"] = function()
     in_repo(function(c)
       local targets, viewer = capture_viewer()
-      branch_diff.open(c.b, c.c, viewer, true)
+      branch_diff.open(c.b, c.c, viewer(true))
       eq(targets, { {
         revset = string.format("fork_point(%s | %s)..%s", c.c, c.b, c.b),
         from_sha = c.main,
@@ -390,7 +357,7 @@ return {
 
   ["presets without shas get only the revset"] = function()
     local targets, viewer = capture_viewer()
-    branch_diff.open("abc", "trunk()", viewer, false)
+    branch_diff.open("abc", "trunk()", viewer(false))
     eq(targets, { { revset = "fork_point(trunk() | abc)..abc" } })
   end,
 
@@ -398,7 +365,7 @@ return {
     in_repo(function(c)
       local targets, viewer = capture_viewer()
       local notes = capture_notify(function()
-        branch_diff.open(c.b .. " | " .. c.c, c.main, viewer, true)
+        branch_diff.open(c.b .. " | " .. c.c, c.main, viewer(true))
       end)
       eq(targets, {})
       eq(notes, { {
@@ -412,7 +379,7 @@ return {
     in_repo(function()
       local targets, viewer = capture_viewer()
       local notes = capture_notify(function()
-        branch_diff.open("nope", "trunk()", viewer, true)
+        branch_diff.open("nope", "trunk()", viewer(true))
       end)
       eq(targets, {})
       eq(#notes, 1)
@@ -448,7 +415,7 @@ return {
       run("bookmark", "set", "main", "feat", "-r", "@")
       run("git", "fetch")
       local bookmarks
-      jj.list_bookmarks(function(bms) bookmarks = bms end, error)
+      jj.get_bookmark_targets(function(bms) bookmarks = bms end, error)
       eq(bookmarks, {
         { name = "feat", remote = "origin", commit_sha = y, description = "y" },
         { name = "main", commit_sha = x, description = "x" },
@@ -636,7 +603,7 @@ return {
 
       -- 3. Pick the parent: only the changes above feat-1
       local targets, viewer = capture_viewer()
-      branch_diff.open(options[1].ref, bases[1].ref, viewer, true)
+      branch_diff.open(options[1].ref, bases[1].ref, viewer(true))
       eq({ targets[1].from_sha, targets[1].to_sha }, { f1, f2 })
       local above = vim.split(run("log", "--no-graph", "-r", targets[1].revset, "-T", 'commit_id ++ "\n"'), "\n")
       eq(above, { f2, f2_old })
@@ -672,6 +639,48 @@ return {
       assert(#change.change_id >= 8, change.change_id)
       jj.get_change("@", function(ch) change = ch end)
       eq({ change.commit_sha, change.is_working_copy }, { c.c, true })
+    end)
+  end,
+
+  ["a criss-cross merge with several fork points is refused"] = function()
+    in_repo(function(c, run)
+      run("new", c.a, c.c, "-m", "m1")
+      run("new", c.c, c.a, "-m", "m2")
+      local m1, m2 = run("log", "--no-graph", "-r", "description(exact:'m1\n')", "-T", "commit_id"),
+        run("log", "--no-graph", "-r", "@", "-T", "commit_id")
+      local targets, viewer = capture_viewer()
+      local notes = capture_notify(function()
+        branch_diff.open(m1, m2, viewer(true))
+      end)
+      eq(targets, {})
+      eq(notes, { {
+        msg = "The fork point has 2 commits; the diff viewer needs exactly one",
+        level = vim.log.levels.ERROR,
+      } })
+    end)
+  end,
+
+  ["a commit whose only bookmark is conflicted does not stop the parent walk"] = function()
+    in_pushed_repo(function(run, sha)
+      run("new", "main", "-m", "a")
+      run("bookmark", "create", "feat-a", "-r", "@")
+      run("new", "-m", "b")
+      run("bookmark", "create", "feat", "-r", "@")
+      run("git", "push", "-b", "feat-a", "-b", "feat")
+      -- `feat` moves on the remote and locally: the fetch leaves it conflicted
+      run("new", "feat-a", "-m", "y")
+      run("bookmark", "create", "tmp", "-r", "@")
+      run("git", "push", "-b", "tmp")
+      local y = sha("@")
+      local origin = vim.fn.getcwd() .. "/../origin.git"
+      vim.system({ "git", "--git-dir", origin, "update-ref", "refs/heads/feat", y }):wait()
+      run("new", "feat", "-m", "x")
+      run("bookmark", "set", "feat", "-r", "@")
+      run("git", "fetch")
+      run("new", "-m", "top")
+      local ctx = context_at("@")
+      eq(ctx.graph[sha("@-")].bookmarks, {})
+      eq(branch_diff.parent_commits(ctx.graph, sha("@")), { sha("feat-a") })
     end)
   end,
 }

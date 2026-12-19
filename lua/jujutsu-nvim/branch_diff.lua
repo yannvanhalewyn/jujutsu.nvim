@@ -6,10 +6,12 @@ local jj = require("jujutsu-nvim.jujutsu")
 local M = {}
 
 --- @class JJBranchDiffContext
---- @field cursor JJCursorChange? The change at the cursor, if any
+--- @field cursor JJLogChange? The change at the cursor, if any
 --- @field bookmarks JJBookmark[]? All bookmarks, in `jj bookmark list` order
---- @field log_changes JJCursorChange[]? The changes of the log's current revset, in log order
+--- @field log_changes JJLogChange[]? The changes of the log's current revset, in log order
 --- @field graph JJGraph? The commits between trunk and the bookmarks plus the cursor change
+--- @field groups JJBookmarkGroup[]? `bookmarks` grouped, computed once on first use
+--- @field groups_by_commit table<string, JJBookmarkGroup>? `groups` by commit id
 
 --- @class JJBranchDiffOption
 --- @field label string Text shown in the picker
@@ -29,15 +31,29 @@ local function describe(description)
   return description
 end
 
---- @param change JJCursorChange
+--- @param commit_sha string
+--- @return string
+local function short_sha(commit_sha)
+  return commit_sha:sub(1, 8)
+end
+
+--- @param change JJLogChange The change at the cursor
+--- @return string
+local function current_change_tag(change)
+  return change.is_working_copy and "(current change, @)" or "(current change)"
+end
+
+-- Changes stand for their commit id, not their change id, so a divergent
+-- change is unambiguous
+
+--- @param change JJLogChange
 --- @return JJBranchDiffOption
 local function current_change_option(change)
-  local tag = change.is_working_copy and "(current change, @)" or "(current change)"
   return {
     label = string.format(
-      "%s %s  %s  %s", change.change_id, tag, change.commit_sha:sub(1, 8), describe(change.description)
+      "%s %s  %s  %s",
+      change.change_id, current_change_tag(change), short_sha(change.commit_sha), describe(change.description)
     ),
-    -- The commit id, not the change id, so a divergent change is unambiguous
     ref = change.commit_sha,
     name = change.change_id,
     commit_sha = change.commit_sha,
@@ -78,7 +94,7 @@ local function group_option(group, tag)
   return {
     label = string.format(
       "%s%s  %s  %s",
-      names, tag and " " .. tag or "", group.commit_sha:sub(1, 8), describe(group.description)
+      names, tag and " " .. tag or "", short_sha(group.commit_sha), describe(group.description)
     ),
     ref = group.names[1],
     name = group.names[1],
@@ -86,24 +102,21 @@ local function group_option(group, tag)
   }
 end
 
---- @param change JJCursorChange A change of the log's revset
---- @param cursor JJCursorChange?
+--- @param change JJLogChange A change of the log's revset
+--- @param cursor JJLogChange?
 --- @return JJBranchDiffOption
 local function log_change_option(change, cursor)
   local id = change.change_id
   if cursor and change.commit_sha == cursor.commit_sha then
-    id = id .. (change.is_working_copy and " (current change, @)" or " (current change)")
-  elseif change.is_working_copy then
-    id = id .. " (@)"
+    id = id .. " " .. current_change_tag(change)
   end
-  local fields = { id, change.commit_sha:sub(1, 8) }
+  local fields = { id, short_sha(change.commit_sha) }
   if #change.bookmarks > 0 then
     table.insert(fields, table.concat(change.bookmarks, " "))
   end
   table.insert(fields, describe(change.description))
   return {
     label = table.concat(fields, "  "),
-    -- The commit id, not the change id, so a divergent change is unambiguous
     ref = change.commit_sha,
     name = change.change_id,
   }
@@ -159,21 +172,31 @@ M.parent_commits = function(graph, commit_sha)
   end, found)
 end
 
+--- The bookmark groups of `ctx`, computed on first use
+--- @param ctx JJBranchDiffContext
+--- @return JJBookmarkGroup[]
+local function groups_of(ctx)
+  if not ctx.groups then
+    ctx.groups = M.bookmark_groups(ctx.bookmarks or {})
+    ctx.groups_by_commit = {}
+    for _, group in ipairs(ctx.groups) do
+      ctx.groups_by_commit[group.commit_sha] = group
+    end
+  end
+  return ctx.groups
+end
+
 --- The groups on the commits `commit_sha` stacks on, as a list in parent order
 --- and as a set
 --- @param ctx JJBranchDiffContext
---- @param groups JJBookmarkGroup[]
 --- @param commit_sha string?
 --- @return JJBookmarkGroup[], table<JJBookmarkGroup, true>
-local function parent_groups(ctx, groups, commit_sha)
+local function parent_groups(ctx, commit_sha)
   local parents, is_parent = {}, {}
   if not (commit_sha and ctx.graph) then return parents, is_parent end
-  local by_commit = {}
-  for _, group in ipairs(groups) do
-    by_commit[group.commit_sha] = group
-  end
+  groups_of(ctx)
   for _, sha in ipairs(M.parent_commits(ctx.graph, commit_sha)) do
-    local group = by_commit[sha]
+    local group = ctx.groups_by_commit[sha]
     if group then
       table.insert(parents, group)
       is_parent[group] = true
@@ -192,11 +215,10 @@ end
 --- @param ctx JJBranchDiffContext
 --- @return JJBranchDiffOption[]
 M.branch_options = function(ctx)
-  local groups = M.bookmark_groups(ctx.bookmarks or {})
   local cursor_sha = ctx.cursor and ctx.cursor.commit_sha
-  local parents, is_parent = parent_groups(ctx, groups, cursor_sha)
+  local parents, is_parent = parent_groups(ctx, cursor_sha)
   local options, rest = {}, {}
-  for _, group in ipairs(groups) do
+  for _, group in ipairs(groups_of(ctx)) do
     if group.commit_sha == cursor_sha then
       table.insert(options, group_option(group, "(current change)"))
     elseif not is_parent[group] then
@@ -215,11 +237,10 @@ end
 --- @param branch JJBranchDiffOption
 --- @return JJBranchDiffOption[]
 M.base_options = function(ctx, branch)
-  local groups = M.bookmark_groups(ctx.bookmarks or {})
-  local parents, is_parent = parent_groups(ctx, groups, branch.commit_sha)
+  local parents, is_parent = parent_groups(ctx, branch.commit_sha)
   local options = parent_options(parents)
   table.insert(options, { label = "trunk()", ref = "trunk()", name = "trunk()" })
-  for _, group in ipairs(groups) do
+  for _, group in ipairs(groups_of(ctx)) do
     if group.commit_sha ~= branch.commit_sha and not is_parent[group] then
       table.insert(options, group_option(group))
     end
@@ -236,16 +257,18 @@ end
 
 --- Reads from jj what the pickers offer. A failure is reported and `callback`
 --- is not called.
---- @param cursor JJCursorChange? The change at the cursor, if any
+--- @param cursor JJLogChange? The change at the cursor, if any
 --- @param log_revset string? The log view's revset; nil for `jj log`'s default one
 --- @param callback fun(ctx: JJBranchDiffContext)
 M.read_context = function(cursor, log_revset, callback)
   local heads = cursor and "bookmarks() | " .. cursor.commit_sha or "bookmarks()"
-  jj.list_bookmarks(function(bookmarks)
+  jj.get_bookmark_targets(function(bookmarks)
     jj.read_graph("trunk()..(" .. heads .. ")", function(graph)
       jj.get_log_changes(log_revset, function(log_changes)
         callback({ cursor = cursor, bookmarks = bookmarks, log_changes = log_changes, graph = graph })
-      end, notify_error)
+      end, function(message)
+        notify_error("Failed to read the log's changes: " .. message)
+      end)
     end, function(message)
       notify_error("Failed to read the graph: " .. message)
     end)
@@ -280,13 +303,12 @@ end
 --- Opens `viewer` on everything `ref` adds since its fork point with `base`.
 --- @param ref string Revset of the branch
 --- @param base string Revset of the base
---- @param viewer fun(target: JJDiffTarget)
---- @param needs_shas boolean Whether the viewer reads `from_sha`/`to_sha`
-M.open = function(ref, base, viewer, needs_shas)
+--- @param viewer JJDiffPreset
+M.open = function(ref, base, viewer)
   local fork_point = string.format("fork_point(%s | %s)", base, ref)
   local target = { revset = fork_point .. ".." .. ref }
-  if not needs_shas then
-    viewer(target)
+  if not viewer.needs_shas then
+    viewer.open(target)
     return
   end
 
@@ -296,9 +318,13 @@ M.open = function(ref, base, viewer, needs_shas)
       return
     end
     jj.resolve_commits(fork_point, function(forks)
+      if #forks ~= 1 then
+        notify_error(string.format("The fork point has %d commits; the diff viewer needs exactly one", #forks))
+        return
+      end
       target.from_sha = forks[1]
       target.to_sha = heads[1]
-      viewer(target)
+      viewer.open(target)
     end, notify_error)
   end, notify_error)
 end

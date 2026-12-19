@@ -95,58 +95,73 @@ M.config = vim.deepcopy(default_config)
 
 --- @class JJDiffTarget
 --- @field revset string Revset covering the changes to diff
---- @field from_sha string Commit the range starts from (exclusive base)
---- @field to_sha string Commit the range ends at (inclusive)
+--- @field from_sha string? Commit the range starts from (exclusive base); set for presets needing shas
+--- @field to_sha string? Commit the range ends at (inclusive); set for presets needing shas
+
+--- @class JJDiffPreset
+--- @field open fun(target: JJDiffTarget)
+--- @field needs_shas boolean Whether `open` reads `from_sha`/`to_sha`, not only `revset`
 
 --- Builds a diff target from changes in chronological order (oldest to newest).
 --- Uses commit SHAs instead of change IDs to avoid issues with divergent changes.
+--- A change on jj's root commit has no git parent: it starts from the empty tree.
 --- @param changes JJChange[]
 --- @return JJDiffTarget
 M.diff_target_for_changes = function(changes)
   local commit_shas = vim.tbl_map(function(c) return c.commit_sha end, changes)
   return {
     revset = jj.make_revset(commit_shas),
-    from_sha = changes[1].commit_sha .. "~1",
+    from_sha = changes[1].parent_is_root and jj.EMPTY_TREE or changes[1].commit_sha .. "~1",
     to_sha = changes[#changes].commit_sha,
   }
 end
 
---- @type table<string, fun(target: JJDiffTarget)>
+--- @type table<string, JJDiffPreset>
 M.diff_presets = {
-  difftastic = function(target)
-    vim.cmd("Difft " .. target.revset)
-  end,
+  difftastic = {
+    needs_shas = false,
+    open = function(target)
+      vim.cmd("Difft " .. target.revset)
+    end,
+  },
 
-  diffview = function(target)
-    vim.cmd(string.format("DiffviewOpen %s..%s", target.from_sha, target.to_sha))
-  end,
+  diffview = {
+    needs_shas = true,
+    open = function(target)
+      -- From the merge-base; the empty tree has none, so it diffs directly
+      local dots = target.from_sha == jj.EMPTY_TREE and ".." or "..."
+      vim.cmd(string.format("DiffviewOpen %s%s%s", target.from_sha, dots, target.to_sha))
+    end,
+  },
 
-  codediff = function(target)
-    vim.cmd(string.format("CodeDiff %s %s", target.from_sha, target.to_sha))
-  end,
+  codediff = {
+    needs_shas = true,
+    open = function(target)
+      vim.cmd(string.format("CodeDiff %s %s", target.from_sha, target.to_sha))
+    end,
+  },
 
-  none = function(_)
-    vim.notify("No diff viewer configured", vim.log.levels.INFO)
-  end,
+  none = {
+    needs_shas = false,
+    open = function(_)
+      vim.notify("No diff viewer configured", vim.log.levels.INFO)
+    end,
+  },
 }
 
--- Presets reading `from_sha`/`to_sha`; the others only need the revset
-local presets_needing_shas = { diffview = true, codediff = true }
-
---- @return fun(target: JJDiffTarget) viewer
---- @return boolean needs_shas
+--- @return JJDiffPreset
 local function get_diff_viewer()
   local preset = M.config.diff_preset
 
   local viewer = M.diff_presets[preset]
   if viewer then
-    return viewer, presets_needing_shas[preset] == true
+    return viewer
   else
     vim.notify(
       string.format("Unknown diff viewer preset: '%s'. Using 'none'.", preset),
       vim.log.levels.WARN
     )
-    return M.diff_presets.none, false
+    return M.diff_presets.none
   end
 end
 
@@ -576,7 +591,7 @@ end
 --------------------------------------------------------------------------------
 
 local function bookmark_change(change_id)
-  jj.get_bookmarks(function(bookmarks)
+  jj.get_bookmark_names(function(bookmarks)
     -- Add "Create new bookmark" option at the beginning
     local new_bookmark_name = "[Create new bookmark]"
     local items = { new_bookmark_name }
@@ -872,7 +887,7 @@ end
 local function open_diff_for_changes()
   local viewer = get_diff_viewer()
   local function open(changes)
-    viewer(M.diff_target_for_changes(changes))
+    viewer.open(M.diff_target_for_changes(changes))
   end
   if #get_selected_ids() > 0 then
     get_ordered_selected_changes(open)
@@ -898,8 +913,7 @@ local function diff_branch()
     -- The base picker offers the changes the log view shows
     branch_diff.read_context(cursor, M.state.custom_revset, function(ctx)
       branch_diff.pick(ctx, function(branch, base)
-        local viewer, needs_shas = get_diff_viewer()
-        branch_diff.open(branch.ref, base.ref, viewer, needs_shas)
+        branch_diff.open(branch.ref, base.ref, get_diff_viewer())
       end)
     end)
   end

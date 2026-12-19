@@ -2,6 +2,7 @@
 -- Loads every tests/*_spec.lua; each spec returns a table of name -> function.
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
+package.path = root .. "/tests/?.lua;" .. package.path
 
 local failures, passed = 0, 0
 for _, file in ipairs(vim.fn.globpath(root .. "/tests", "*_spec.lua", false, true)) do

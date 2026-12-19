@@ -6,6 +6,10 @@ local terminal_buffer = require("jujutsu-nvim.terminal_buffer")
 --- @field change_id string Short change ID
 --- @field commit_sha string Full commit SHA
 --- @field description string Change description
+--- @field parent_is_root boolean? Whether a parent is jj's root commit (no git parent)
+
+--- Git's empty tree, the base of a change whose parent is jj's root commit
+M.EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 --- @param cmd string[]
 --- @param on_success function?
@@ -24,6 +28,19 @@ local function run_jj_command(cmd, on_success, on_error)
   end
 end
 
+--- Runs `cmd`, handing its stdout's non-empty lines to `on_lines`, or jj's
+--- trimmed error message to `on_error`
+--- @param cmd string[]
+--- @param on_lines fun(lines: string[])
+--- @param on_error fun(message: string)
+local function read_jj_lines(cmd, on_lines, on_error)
+  run_jj_command(cmd, function(result)
+    on_lines(vim.split(result.stdout or "", "\n", { trimempty = true }))
+  end, function(result)
+    on_error(vim.trim(result.stderr or ""))
+  end)
+end
+
 --------------------------------------------------------------------------------
 -- Change queries
 
@@ -38,7 +55,8 @@ end
 --- @param revset string Revset expression to query
 --- @param callback fun(changes: JJChange[]) Callback with array of changes
 M.get_changes = function(revset, callback)
-  local template = 'separate(";", change_id.short(), commit_id, coalesce(description, " ")) ++ "\n---END-CHANGE---\n"'
+  local template = 'separate(";", change_id.short(), commit_id, '
+    .. 'if(parents.any(|p| p.root()), "root", "-"), coalesce(description, " ")) ++ "\n---END-CHANGE---\n"'
 
   run_jj_command(
     { "jj", "log", "--no-graph", "-r", revset, "-T", template },
@@ -51,13 +69,14 @@ M.get_changes = function(revset, callback)
         if change_block ~= "" then
           -- Split on first semicolon only (to handle multiline descriptions)
           -- local change_id, commit_sha, description = change_block:match("^([^;]*);(.*);(.*)$")
-          local change_id, commit_sha, description = unpack(vim.split(change_block, ";"))
+          local change_id, commit_sha, root, description = unpack(vim.split(change_block, ";"))
           if change_id then
             -- Trim the change_id and preserve description as-is (including newlines)
             change_id = change_id:gsub("^%s*(.-)%s*$", "%1")
             table.insert(changes, {
               change_id = change_id,
               commit_sha = commit_sha,
+              parent_is_root = root == "root",
               description = description
             })
           end
@@ -72,7 +91,7 @@ M.get_changes = function(revset, callback)
   )
 end
 
---- @class JJCursorChange
+--- @class JJLogChange
 --- @field change_id string Shortest change ID, at least 8 characters
 --- @field commit_sha string Full commit SHA
 --- @field description string First line of the description
@@ -81,7 +100,7 @@ end
 
 --- Get the changes of a revset, in log order
 --- @param revset string? Revset to read; nil reads `jj log`'s default one
---- @param on_success fun(changes: JJCursorChange[])
+--- @param on_success fun(changes: JJLogChange[])
 --- @param on_error fun(message: string) Called with jj's own error message
 M.get_log_changes = function(revset, on_success, on_error)
   local template = 'change_id.shortest(8) ++ "\\t" ++ commit_id ++ "\\t" '
@@ -92,9 +111,9 @@ M.get_log_changes = function(revset, on_success, on_error)
   if revset then
     vim.list_extend(cmd, { "-r", revset })
   end
-  run_jj_command(cmd, function(result)
+  read_jj_lines(cmd, function(lines)
     local changes = {}
-    for _, line in ipairs(vim.split(result.stdout or "", "\n", { trimempty = true })) do
+    for _, line in ipairs(lines) do
       local change_id, commit_sha, wc, bookmarks, description =
         line:match("^(.-)\t(.-)\t(.-)\t(.-)\t(.*)$")
       table.insert(changes, {
@@ -106,14 +125,12 @@ M.get_log_changes = function(revset, on_success, on_error)
       })
     end
     on_success(changes)
-  end, function(result)
-    on_error(vim.trim(result.stderr or ""))
-  end)
+  end, on_error)
 end
 
 --- Get one change with its working-copy flag
 --- @param rev string Revision resolving to a single commit
---- @param callback fun(change: JJCursorChange?) Called with nil unless `rev` is exactly one commit
+--- @param callback fun(change: JJLogChange?) Called with nil unless `rev` is exactly one commit
 M.get_change = function(rev, callback)
   M.get_log_changes(rev, function(changes)
     callback(#changes == 1 and changes[1] or nil)
@@ -127,15 +144,7 @@ end
 --- @param on_success fun(commit_shas: string[])
 --- @param on_error fun(message: string) Called with jj's own error message
 M.resolve_commits = function(revset, on_success, on_error)
-  run_jj_command(
-    { "jj", "log", "--no-graph", "-r", revset, "-T", 'commit_id ++ "\n"' },
-    function(result)
-      on_success(vim.split(result.stdout or "", "\n", { trimempty = true }))
-    end,
-    function(result)
-      on_error(vim.trim(result.stderr or ""))
-    end
-  )
+  read_jj_lines({ "jj", "log", "--no-graph", "-r", revset, "-T", 'commit_id ++ "\n"' }, on_success, on_error)
 end
 
 --- Get changes by their IDs
@@ -280,7 +289,9 @@ M.undo = function(op_id, on_success)
   run_jj_command({ "jj", "undo", op_id }, on_success)
 end
 
-M.get_bookmarks = function(callback)
+--- Get the names of the local bookmarks
+--- @param callback fun(names: string[])
+M.get_bookmark_names = function(callback)
   run_jj_command(
     { "jj", "bookmark", "list", "-T", "name ++ '\n'"},
     function(result)
@@ -310,16 +321,16 @@ local bookmark_template = 'if(remote != "git" && normal_target, '
   .. 'name ++ "\\t" ++ remote ++ "\\t" ++ normal_target.commit_id() ++ "\\t" '
   .. '++ normal_target.description().first_line() ++ "\\n")'
 
---- List all bookmarks, local and remote, in `jj bookmark list` order. The
---- internal @git remote and conflicted bookmarks are left out.
+--- Get all bookmarks, local and remote, with their targets, in `jj bookmark
+--- list` order. The internal @git remote and conflicted bookmarks are left out.
 --- @param on_success fun(bookmarks: JJBookmark[])
 --- @param on_error fun(message: string) Called with jj's own error message
-M.list_bookmarks = function(on_success, on_error)
-  run_jj_command(
+M.get_bookmark_targets = function(on_success, on_error)
+  read_jj_lines(
     { "jj", "bookmark", "list", "--all-remotes", "-T", bookmark_template },
-    function(result)
+    function(lines)
       local bookmarks = {}
-      for _, line in ipairs(vim.split(result.stdout or "", "\n", { trimempty = true })) do
+      for _, line in ipairs(lines) do
         local name, remote, commit_sha, description = line:match("^(.-)\t(.-)\t(.-)\t(.*)$")
         table.insert(bookmarks, {
           name = name,
@@ -330,31 +341,29 @@ M.list_bookmarks = function(on_success, on_error)
       end
       on_success(bookmarks)
     end,
-    function(result)
-      on_error(vim.trim(result.stderr or ""))
-    end
+    on_error
   )
 end
 
 --- @class JJGraphNode
 --- @field parents string[] Parent commit ids, first parent first
---- @field bookmarks string[] Names of the local bookmarks on it
+--- @field bookmarks string[] Names of the local bookmarks on it, conflicted ones left out
 
 --- @alias JJGraph table<string, JJGraphNode> Nodes by commit id
 
 local graph_template = 'commit_id ++ "\\t" ++ parents.map(|c| c.commit_id()).join(" ") ++ "\\t" '
-  .. '++ local_bookmarks.map(|b| b.name()).join(" ") ++ "\\n"'
+  .. '++ local_bookmarks.filter(|b| !b.conflict()).map(|b| b.name()).join(" ") ++ "\\n"'
 
 --- Read the commits of a revset, each with its parents and local bookmarks
 --- @param revset string
 --- @param on_success fun(graph: JJGraph)
 --- @param on_error fun(message: string) Called with jj's own error message
 M.read_graph = function(revset, on_success, on_error)
-  run_jj_command(
+  read_jj_lines(
     { "jj", "log", "--no-graph", "-r", revset, "-T", graph_template },
-    function(result)
+    function(lines)
       local graph = {}
-      for _, line in ipairs(vim.split(result.stdout or "", "\n", { trimempty = true })) do
+      for _, line in ipairs(lines) do
         local commit_sha, parents, bookmarks = line:match("^(.-)\t(.-)\t(.*)$")
         graph[commit_sha] = {
           parents = vim.split(parents, " ", { trimempty = true }),
@@ -363,9 +372,7 @@ M.read_graph = function(revset, on_success, on_error)
       end
       on_success(graph)
     end,
-    function(result)
-      on_error(vim.trim(result.stderr or ""))
-    end
+    on_error
   )
 end
 
