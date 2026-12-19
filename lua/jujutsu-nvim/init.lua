@@ -895,9 +895,14 @@ end
 --- Selections are ignored.
 local function diff_branch()
   local function pick(cursor)
-    branch_diff.pick({ cursor = cursor }, function(branch, base)
-      local viewer, needs_shas = get_diff_viewer()
-      branch_diff.open(branch.ref, base.ref, viewer, needs_shas)
+    -- The base picker offers the changes the log view shows
+    jj.get_log_changes(M.state.custom_revset, function(log_changes)
+      branch_diff.pick({ cursor = cursor, log_changes = log_changes }, function(branch, base)
+        local viewer, needs_shas = get_diff_viewer()
+        branch_diff.open(branch.ref, base.ref, viewer, needs_shas)
+      end)
+    end, function(message)
+      vim.notify(message, vim.log.levels.ERROR)
     end)
   end
 

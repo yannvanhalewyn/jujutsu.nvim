@@ -77,33 +77,49 @@ end
 --- @field commit_sha string Full commit SHA
 --- @field description string First line of the description
 --- @field is_working_copy boolean Whether it is this workspace's `@`
+--- @field bookmarks string[] Bookmarks on it, as `jj log` shows them (`name` or `name@remote`)
+
+--- Get the changes of a revset, in log order
+--- @param revset string? Revset to read; nil reads `jj log`'s default one
+--- @param on_success fun(changes: JJCursorChange[])
+--- @param on_error fun(message: string) Called with jj's own error message
+M.get_log_changes = function(revset, on_success, on_error)
+  local template = 'change_id.shortest(8) ++ "\\t" ++ commit_id ++ "\\t" '
+    .. '++ if(current_working_copy, "@", "-") ++ "\\t" '
+    .. '++ bookmarks.map(|b| if(b.remote(), b.name() ++ "@" ++ b.remote(), b.name())).join(" ") ++ "\\t" '
+    .. '++ description.first_line() ++ "\\n"'
+  local cmd = { "jj", "log", "--no-graph", "-T", template }
+  if revset then
+    vim.list_extend(cmd, { "-r", revset })
+  end
+  run_jj_command(cmd, function(result)
+    local changes = {}
+    for _, line in ipairs(vim.split(result.stdout or "", "\n", { trimempty = true })) do
+      local change_id, commit_sha, wc, bookmarks, description =
+        line:match("^(.-)\t(.-)\t(.-)\t(.-)\t(.*)$")
+      table.insert(changes, {
+        change_id = change_id,
+        commit_sha = commit_sha,
+        description = description,
+        is_working_copy = wc == "@",
+        bookmarks = vim.split(bookmarks, " ", { trimempty = true }),
+      })
+    end
+    on_success(changes)
+  end, function(result)
+    on_error(vim.trim(result.stderr or ""))
+  end)
+end
 
 --- Get one change with its working-copy flag
 --- @param rev string Revision resolving to a single commit
 --- @param callback fun(change: JJCursorChange?) Called with nil unless `rev` is exactly one commit
 M.get_change = function(rev, callback)
-  local template = 'change_id.shortest(8) ++ "\\t" ++ commit_id ++ "\\t" '
-    .. '++ if(current_working_copy, "@", "-") ++ "\\t" ++ description.first_line() ++ "\\n"'
-  run_jj_command(
-    { "jj", "log", "--no-graph", "-r", rev, "-T", template },
-    function(result)
-      local lines = vim.split(result.stdout or "", "\n", { trimempty = true })
-      if #lines ~= 1 then
-        callback(nil)
-        return
-      end
-      local change_id, commit_sha, wc, description = lines[1]:match("^(.-)\t(.-)\t(.-)\t(.*)$")
-      callback({
-        change_id = change_id,
-        commit_sha = commit_sha,
-        description = description,
-        is_working_copy = wc == "@",
-      })
-    end,
-    function(result)
-      vim.notify("Failed to get change: " .. (result.stderr or ""), vim.log.levels.ERROR)
-    end
-  )
+  M.get_log_changes(rev, function(changes)
+    callback(#changes == 1 and changes[1] or nil)
+  end, function(message)
+    vim.notify("Failed to get change: " .. message, vim.log.levels.ERROR)
+  end)
 end
 
 --- Resolve a revset to its full commit ids

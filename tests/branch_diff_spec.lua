@@ -111,6 +111,77 @@ return {
     eq(branch_diff.base_options({ cursor = cursor }, branch)[1].ref, "trunk()")
   end,
 
+  ["the base picker ends with the log's changes, in log order"] = function()
+    local wc = { change_id = "wwwwwwww", commit_sha = "fedcba9876543210", description = "Wip",
+      bookmarks = {}, is_working_copy = true }
+    local other = { change_id = "oooooooo", commit_sha = "0123456789abcdef", description = "",
+      bookmarks = { "feat-1", "feat-1@origin" }, is_working_copy = false }
+    local at_cursor = vim.tbl_extend("force", cursor, { bookmarks = {} })
+    local ctx = { cursor = cursor, log_changes = { wc, at_cursor, other } }
+    local branch = branch_diff.branch_options(ctx)[1]
+    eq(labels(branch_diff.base_options(ctx, branch)), {
+      "trunk()",
+      "wwwwwwww (@)  fedcba98  Wip",
+      "kxqpmzry (current change)  1a2b3c4d  Add branch diff",
+      "oooooooo  01234567  feat-1 feat-1@origin  (no description set)",
+    })
+  end,
+
+  ["the cursor change in the log carries @ when it is the working copy"] = function()
+    local wc = vim.tbl_extend("force", cursor, { bookmarks = { "feat" }, is_working_copy = true })
+    local ctx = { cursor = wc, log_changes = { wc } }
+    local options = branch_diff.base_options(ctx, branch_diff.branch_options(ctx)[1])
+    eq(options[#options].label, "kxqpmzry (current change, @)  1a2b3c4d  feat  Add branch diff")
+  end,
+
+  ["a log change as base stands for its commit id"] = function()
+    local divergent = vim.tbl_extend("force", cursor, { bookmarks = {} })
+    local ctx = { log_changes = { divergent } }
+    local base = branch_diff.base_options(ctx, { ref = "x", name = "x" })[2]
+    eq({ base.ref, base.name }, { cursor.commit_sha, "kxqpmzry" })
+  end,
+
+  ["the log's changes are read from jj in log order"] = function()
+    in_repo(function(c)
+      local changes
+      jj.get_log_changes("all()", function(chs) changes = chs end)
+      eq(vim.tbl_map(function(ch) return ch.commit_sha end, changes),
+        { c.c, c.b, c.a, c.main, string.rep("0", 40) })
+      eq({ changes[1].is_working_copy, changes[1].description, changes[1].bookmarks },
+        { true, "c", {} })
+      eq({ changes[4].is_working_copy, changes[4].bookmarks }, { false, { "main" } })
+    end)
+  end,
+
+  ["a custom log revset offers only its changes"] = function()
+    in_repo(function(c)
+      local changes
+      jj.get_log_changes("main..", function(chs) changes = chs end)
+      eq(vim.tbl_map(function(ch) return ch.commit_sha end, changes), { c.c, c.b, c.a })
+    end)
+  end,
+
+  ["picking a log change as base diffs the branch from their fork point"] = function()
+    in_repo(function(c)
+      local log_changes
+      jj.get_log_changes("all()", function(chs) log_changes = chs end)
+      local ctx = { cursor = log_changes[2], log_changes = log_changes }
+      local picked
+      with_pickers({ 1, 2 }, function()
+        branch_diff.pick(ctx, function(branch, base) picked = { branch.ref, base.ref } end)
+      end)
+      eq(picked, { c.b, c.c })
+      local targets, viewer = capture_viewer()
+      branch_diff.open(picked[1], picked[2], viewer, true)
+      branch_diff.open(picked[1], picked[2], viewer, false)
+      local revset = string.format("fork_point(%s | %s)..%s", c.c, c.b, c.b)
+      eq(targets, {
+        { revset = revset, from_sha = c.main, to_sha = c.b },
+        { revset = revset },
+      })
+    end)
+  end,
+
   ["picking a branch then a base hands both on"] = function()
     local picked
     local seen = with_pickers({ 1, 1 }, function()

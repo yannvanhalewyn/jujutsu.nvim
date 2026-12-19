@@ -7,6 +7,7 @@ local M = {}
 
 --- @class JJBranchDiffContext
 --- @field cursor JJCursorChange? The change at the cursor, if any
+--- @field log_changes JJCursorChange[]? The changes of the log's current revset, in log order
 
 --- @class JJBranchDiffOption
 --- @field label string Text shown in the picker
@@ -34,6 +35,29 @@ local function current_change_option(change)
   }
 end
 
+--- @param change JJCursorChange A change of the log's revset
+--- @param cursor JJCursorChange?
+--- @return JJBranchDiffOption
+local function log_change_option(change, cursor)
+  local id = change.change_id
+  if cursor and change.commit_sha == cursor.commit_sha then
+    id = id .. (change.is_working_copy and " (current change, @)" or " (current change)")
+  elseif change.is_working_copy then
+    id = id .. " (@)"
+  end
+  local fields = { id, change.commit_sha:sub(1, 8) }
+  if #change.bookmarks > 0 then
+    table.insert(fields, table.concat(change.bookmarks, " "))
+  end
+  table.insert(fields, describe(change.description))
+  return {
+    label = table.concat(fields, "  "),
+    -- The commit id, not the change id, so a divergent change is unambiguous
+    ref = change.commit_sha,
+    name = change.change_id,
+  }
+end
+
 --- Options of the branch picker, most likely first
 --- @param ctx JJBranchDiffContext
 --- @return JJBranchDiffOption[]
@@ -50,9 +74,13 @@ end
 --- @param branch JJBranchDiffOption
 --- @return JJBranchDiffOption[]
 M.base_options = function(ctx, branch)
-  return {
+  local options = {
     { label = "trunk()", ref = "trunk()", name = "trunk()" },
   }
+  for _, change in ipairs(ctx.log_changes or {}) do
+    table.insert(options, log_change_option(change, ctx.cursor))
+  end
+  return options
 end
 
 local function format_item(option)
