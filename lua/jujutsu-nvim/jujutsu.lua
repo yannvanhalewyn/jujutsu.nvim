@@ -299,6 +299,43 @@ M.get_bookmarks = function(callback)
   )
 end
 
+--- @class JJBookmark
+--- @field name string
+--- @field remote string? Remote name, nil for a local bookmark
+--- @field commit_sha string Full commit id of the target
+--- @field description string First line of the target's description
+
+-- One line per bookmark with a single target, leaving out the internal @git remote
+local bookmark_template = 'if(remote != "git" && normal_target, '
+  .. 'name ++ "\\t" ++ remote ++ "\\t" ++ normal_target.commit_id() ++ "\\t" '
+  .. '++ normal_target.description().first_line() ++ "\\n")'
+
+--- List all bookmarks, local and remote, in `jj bookmark list` order. The
+--- internal @git remote and conflicted bookmarks are left out.
+--- @param on_success fun(bookmarks: JJBookmark[])
+--- @param on_error fun(message: string) Called with jj's own error message
+M.list_bookmarks = function(on_success, on_error)
+  run_jj_command(
+    { "jj", "bookmark", "list", "--all-remotes", "-T", bookmark_template },
+    function(result)
+      local bookmarks = {}
+      for _, line in ipairs(vim.split(result.stdout or "", "\n", { trimempty = true })) do
+        local name, remote, commit_sha, description = line:match("^(.-)\t(.-)\t(.-)\t(.*)$")
+        table.insert(bookmarks, {
+          name = name,
+          remote = remote ~= "" and remote or nil,
+          commit_sha = commit_sha,
+          description = description,
+        })
+      end
+      on_success(bookmarks)
+    end,
+    function(result)
+      on_error(vim.trim(result.stderr or ""))
+    end
+  )
+end
+
 M.create_bookmark = function(bookmark_name, change_id, on_success)
   run_jj_command(
     { "jj", "bookmark", "create", bookmark_name, "-r", change_id },

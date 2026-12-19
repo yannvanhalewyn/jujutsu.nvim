@@ -16,6 +16,22 @@ local cursor = {
   is_working_copy = false,
 }
 
+local A, B, M = ("a"):rep(40), ("b"):rep(40), ("e"):rep(40)
+
+-- In `jj bookmark list` order: `feat-2@origin` is behind `feat-2`, which sits on
+-- the cursor; `main`, `main@origin` and `release` coincide.
+local bookmarks = {
+  { name = "feat-1", commit_sha = A, description = "Add feat 1" },
+  { name = "feat-1", remote = "origin", commit_sha = A, description = "Add feat 1" },
+  { name = "feat-2", commit_sha = cursor.commit_sha, description = "Add branch diff" },
+  { name = "feat-2", remote = "origin", commit_sha = B, description = "Old feat 2" },
+  { name = "main", commit_sha = M, description = "" },
+  { name = "main", remote = "origin", commit_sha = M, description = "" },
+  { name = "release", commit_sha = M, description = "" },
+}
+
+local elsewhere = vim.tbl_extend("force", cursor, { commit_sha = ("f"):rep(40) })
+
 --- Stubs vim.ui.select and vim.notify; `answers` picks an option index per
 --- picker (nil cancels). Returns the prompts, the offered labels and notifications.
 local function with_pickers(answers, fn)
@@ -27,7 +43,10 @@ local function with_pickers(answers, fn)
     local answer = answers[#seen.prompts]
     on_choice(answer and items[answer] or nil)
   end
-  vim.notify = function(msg) table.insert(seen.notes, msg) end
+  vim.notify = function(msg, level)
+    assert(level == vim.log.levels.ERROR, msg)
+    table.insert(seen.notes, msg)
+  end
   local ok, err = pcall(fn)
   vim.ui.select, vim.notify = orig_select, orig_notify
   assert(ok, err)
@@ -64,8 +83,28 @@ local function in_repo(fn)
       a = sha("description(exact:'a\n')"),
       b = sha("description(exact:'b\n')"),
       c = sha("description(exact:'c\n')"),
-    })
+    }, run)
   end)
+  vim.fn.chdir(prev)
+  vim.fn.delete(dir, "rf")
+  assert(ok, err)
+end
+
+--- Runs `fn` in an empty temp dir; `fn` gets a jj runner, a commit id resolver and the dir.
+local function in_temp_dir(fn)
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  local prev = vim.fn.getcwd()
+  vim.fn.chdir(dir)
+  local function run(...)
+    local result = vim.system({ "jj", ... }, { text = true }):wait()
+    assert(result.code == 0, result.stderr)
+    return vim.trim(result.stdout)
+  end
+  local function sha(rev)
+    return run("log", "--no-graph", "-r", rev, "-T", "commit_id")
+  end
+  local ok, err = pcall(fn, run, sha, dir)
   vim.fn.chdir(prev)
   vim.fn.delete(dir, "rf")
   assert(ok, err)
@@ -103,6 +142,94 @@ return {
 
   ["without a change at the cursor there is no current-change option"] = function()
     eq(branch_diff.branch_options({}), {})
+  end,
+
+  ["a bookmark group on the cursor's change replaces the change option"] = function()
+    local options = branch_diff.branch_options({ cursor = cursor, bookmarks = bookmarks })
+    eq(labels(options), {
+      "feat-2 (current change)  1a2b3c4d  Add branch diff",
+      "feat-1 feat-1@origin  aaaaaaaa  Add feat 1",
+      "feat-2@origin  bbbbbbbb  Old feat 2",
+      "main release main@origin  eeeeeeee  (no description set)",
+    })
+    eq(vim.tbl_map(function(o) return o.ref end, options), { "feat-2", "feat-1", "feat-2@origin", "main" })
+  end,
+
+  ["without a bookmark on the cursor's change every group follows the change"] = function()
+    eq(labels(branch_diff.branch_options({ cursor = elsewhere, bookmarks = bookmarks })), {
+      "kxqpmzry (current change)  ffffffff  Add branch diff",
+      "feat-1 feat-1@origin  aaaaaaaa  Add feat 1",
+      "feat-2  1a2b3c4d  Add branch diff",
+      "feat-2@origin  bbbbbbbb  Old feat 2",
+      "main release main@origin  eeeeeeee  (no description set)",
+    })
+  end,
+
+  ["groups are ordered by their first bookmark in the list"] = function()
+    local listed = {
+      { name = "a", remote = "origin", commit_sha = B, description = "b" },
+      { name = "b", commit_sha = A, description = "a" },
+      { name = "c", commit_sha = B, description = "b" },
+    }
+    eq(labels(branch_diff.branch_options({ bookmarks = listed })), {
+      "c a@origin  bbbbbbbb  b",
+      "b  aaaaaaaa  a",
+    })
+  end,
+
+  ["the base picker offers trunk() then every other group"] = function()
+    local ctx = { cursor = cursor, bookmarks = bookmarks }
+    local options = branch_diff.base_options(ctx, branch_diff.branch_options(ctx)[1])
+    eq(labels(options), {
+      "trunk()",
+      "feat-1 feat-1@origin  aaaaaaaa  Add feat 1",
+      "feat-2@origin  bbbbbbbb  Old feat 2",
+      "main release main@origin  eeeeeeee  (no description set)",
+    })
+  end,
+
+  ["the base picker for a change without bookmarks offers every group"] = function()
+    local ctx = { cursor = elsewhere, bookmarks = bookmarks }
+    eq(#branch_diff.base_options(ctx, branch_diff.branch_options(ctx)[1]), 5)
+  end,
+
+  ["a picked group is named by its first name in the base prompt"] = function()
+    local picked
+    local seen = with_pickers({ 3, 2 }, function()
+      branch_diff.pick({ cursor = cursor, bookmarks = bookmarks }, function(branch, base)
+        picked = { branch.ref, base.ref }
+      end)
+    end)
+    eq(seen.prompts, { "Diff branch", "Diff feat-2@origin from its fork point with" })
+    eq(picked, { "feat-2@origin", "feat-1" })
+  end,
+
+  ["a bookmark diffed against another opens the same range in each preset"] = function()
+    in_repo(function(c, run)
+      run("bookmark", "create", "feat", "-r", c.b)
+      run("bookmark", "create", "other", "-r", c.c)
+      local presets = require("jujutsu-nvim").diff_presets
+      local cmds, orig_cmd = {}, vim.cmd
+      vim.cmd = function(cmd) table.insert(cmds, cmd) end
+      local ok, err = pcall(function()
+        for _, preset in ipairs({ { "difftastic", false }, { "diffview", true }, { "codediff", true } }) do
+          branch_diff.read_context(nil, nil, function(ctx)
+            with_pickers({ 1, 3 }, function()
+              branch_diff.pick(ctx, function(branch, base)
+                branch_diff.open(branch.ref, base.ref, presets[preset[1]], preset[2])
+              end)
+            end)
+          end)
+        end
+      end)
+      vim.cmd = orig_cmd
+      assert(ok, err)
+      eq(cmds, {
+        "Difft fork_point(other | feat)..feat",
+        string.format("DiffviewOpen %s..%s", c.main, c.b),
+        string.format("CodeDiff %s %s", c.main, c.b),
+      })
+    end)
   end,
 
   ["the base picker offers trunk()"] = function()
@@ -255,6 +382,49 @@ return {
   ["the commit id is read from a log header line"] = function()
     eq(jj.extract_commit_id("○  uvykpuku yann@x.com 2026-12-19 14:17:03 feat 3d7cd003"), "3d7cd003")
     eq(jj.extract_commit_id("│  Make diff presets take a target"), nil)
+  end,
+
+  ["bookmarks are read local and remote, without @git or conflicted ones"] = function()
+    in_temp_dir(function(run, sha, dir)
+      vim.system({ "git", "init", "--bare", "-q", dir .. "/origin.git" }):wait()
+      vim.fn.mkdir(dir .. "/repo", "p")
+      vim.fn.chdir(dir .. "/repo")
+      run("git", "init", "--colocate", ".")
+      run("git", "remote", "add", "origin", dir .. "/origin.git")
+      run("describe", "-m", "base\n\nmore")
+      run("bookmark", "create", "main", "feat", "-r", "@")
+      run("git", "push", "-b", "main", "-b", "feat")
+      -- Pushing `main` made it trunk, so `@` already moved onto a fresh commit
+      run("describe", "-m", "y")
+      run("bookmark", "create", "tmp", "-r", "@")
+      run("git", "push", "-b", "tmp")
+      local base, y = sha("@-"), sha("@")
+      -- `feat` moves on the remote and locally: the fetch leaves it conflicted
+      vim.system({ "git", "--git-dir", dir .. "/origin.git", "update-ref", "refs/heads/feat", y }):wait()
+      run("new", base, "-m", "x")
+      local x = sha("@")
+      run("bookmark", "set", "main", "feat", "-r", "@")
+      run("git", "fetch")
+      local bookmarks
+      jj.list_bookmarks(function(bms) bookmarks = bms end, error)
+      eq(bookmarks, {
+        { name = "feat", remote = "origin", commit_sha = y, description = "y" },
+        { name = "main", commit_sha = x, description = "x" },
+        { name = "main", remote = "origin", commit_sha = base, description = "base" },
+        { name = "tmp", commit_sha = y, description = "y" },
+        { name = "tmp", remote = "origin", commit_sha = y, description = "y" },
+      })
+    end)
+  end,
+
+  ["a failure to read the bookmarks is reported and no picker opens"] = function()
+    in_temp_dir(function()
+      local seen = with_pickers({}, function()
+        branch_diff.read_context(cursor, nil, function() error("no picker") end)
+      end)
+      eq({ #seen.prompts, #seen.notes }, { 0, 1 })
+      assert(seen.notes[1]:find("no jj repo", 1, true), seen.notes[1])
+    end)
   end,
 
   ["the change at the cursor is read from jj"] = function()

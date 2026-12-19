@@ -7,12 +7,19 @@ local M = {}
 
 --- @class JJBranchDiffContext
 --- @field cursor JJCursorChange? The change at the cursor, if any
+--- @field bookmarks JJBookmark[]? All bookmarks, in `jj bookmark list` order
 --- @field log_changes JJCursorChange[]? The changes of the log's current revset, in log order
 
 --- @class JJBranchDiffOption
 --- @field label string Text shown in the picker
 --- @field ref string Revset the option stands for
 --- @field name string Name used in the base picker's prompt
+--- @field commit_sha string? Commit the option sits on, nil for `trunk()`
+
+--- @class JJBookmarkGroup
+--- @field names string[] Local names first, then remote ones (`name@remote`)
+--- @field commit_sha string Full commit id all its bookmarks point at
+--- @field description string First line of the commit's description
 
 local function describe(description)
   if description == nil or description == "" then
@@ -32,6 +39,49 @@ local function current_change_option(change)
     -- The commit id, not the change id, so a divergent change is unambiguous
     ref = change.commit_sha,
     name = change.change_id,
+    commit_sha = change.commit_sha,
+  }
+end
+
+--- Groups bookmarks pointing at the same commit, ordered by the position of
+--- their first bookmark in `bookmarks`
+--- @param bookmarks JJBookmark[] In `jj bookmark list` order
+--- @return JJBookmarkGroup[]
+M.bookmark_groups = function(bookmarks)
+  local groups, by_commit, remotes = {}, {}, {}
+  for _, bookmark in ipairs(bookmarks) do
+    local group = by_commit[bookmark.commit_sha]
+    if not group then
+      group = { names = {}, commit_sha = bookmark.commit_sha, description = bookmark.description }
+      by_commit[bookmark.commit_sha] = group
+      remotes[group] = {}
+      table.insert(groups, group)
+    end
+    if bookmark.remote then
+      table.insert(remotes[group], bookmark.name .. "@" .. bookmark.remote)
+    else
+      table.insert(group.names, bookmark.name)
+    end
+  end
+  for _, group in ipairs(groups) do
+    vim.list_extend(group.names, remotes[group])
+  end
+  return groups
+end
+
+--- @param group JJBookmarkGroup
+--- @param tag string? Shown right after the names
+--- @return JJBranchDiffOption
+local function group_option(group, tag)
+  local names = table.concat(group.names, " ")
+  return {
+    label = string.format(
+      "%s%s  %s  %s",
+      names, tag and " " .. tag or "", group.commit_sha:sub(1, 8), describe(group.description)
+    ),
+    ref = group.names[1],
+    name = group.names[1],
+    commit_sha = group.commit_sha,
   }
 end
 
@@ -62,11 +112,20 @@ end
 --- @param ctx JJBranchDiffContext
 --- @return JJBranchDiffOption[]
 M.branch_options = function(ctx)
-  local options = {}
-  if ctx.cursor then
+  local groups = M.bookmark_groups(ctx.bookmarks or {})
+  local cursor_sha = ctx.cursor and ctx.cursor.commit_sha
+  local options, rest = {}, {}
+  for _, group in ipairs(groups) do
+    if group.commit_sha == cursor_sha then
+      table.insert(options, group_option(group, "(current change)"))
+    else
+      table.insert(rest, group_option(group))
+    end
+  end
+  if ctx.cursor and #options == 0 then
     table.insert(options, current_change_option(ctx.cursor))
   end
-  return options
+  return vim.list_extend(options, rest)
 end
 
 --- Options of the base picker for the picked branch, most likely first
@@ -77,10 +136,34 @@ M.base_options = function(ctx, branch)
   local options = {
     { label = "trunk()", ref = "trunk()", name = "trunk()" },
   }
+  for _, group in ipairs(M.bookmark_groups(ctx.bookmarks or {})) do
+    if group.commit_sha ~= branch.commit_sha then
+      table.insert(options, group_option(group))
+    end
+  end
   for _, change in ipairs(ctx.log_changes or {}) do
     table.insert(options, log_change_option(change, ctx.cursor))
   end
   return options
+end
+
+local function notify_error(message)
+  vim.notify(message, vim.log.levels.ERROR)
+end
+
+--- Reads from jj what the pickers offer. A failure is reported and `callback`
+--- is not called.
+--- @param cursor JJCursorChange? The change at the cursor, if any
+--- @param log_revset string? The log view's revset; nil for `jj log`'s default one
+--- @param callback fun(ctx: JJBranchDiffContext)
+M.read_context = function(cursor, log_revset, callback)
+  jj.list_bookmarks(function(bookmarks)
+    jj.get_log_changes(log_revset, function(log_changes)
+      callback({ cursor = cursor, bookmarks = bookmarks, log_changes = log_changes })
+    end, notify_error)
+  end, function(message)
+    notify_error("Failed to read bookmarks: " .. message)
+  end)
 end
 
 local function format_item(option)
@@ -104,10 +187,6 @@ M.pick = function(ctx, on_picked)
       on_picked(branch, base)
     end)
   end)
-end
-
-local function notify_error(message)
-  vim.notify(message, vim.log.levels.ERROR)
 end
 
 --- Opens `viewer` on everything `ref` adds since its fork point with `base`.
