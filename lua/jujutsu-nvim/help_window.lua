@@ -24,10 +24,11 @@ local action_help_info = {
   set_revset = { group = "log", order = 3 },
 
   open_diff = { group = "navigation", order = 3 },
-  toggle_inline_files = { group = "navigation", order = 4 },
-  open_file_at_cursor = { group = "navigation", order = 5 },
-  open_file_at_revision = { group = "navigation", order = 6 },
-  open_file_menu = { group = "navigation", order = 7 },
+  diff_branch = { group = "navigation", order = 4 },
+  toggle_inline_files = { group = "navigation", order = 5 },
+  open_file_at_cursor = { group = "navigation", order = 6 },
+  open_file_at_revision = { group = "navigation", order = 7 },
+  open_file_menu = { group = "navigation", order = 8 },
 
   describe = { group = "basic_operations", order = 1 },
   new_change = { group = "basic_operations", order = 2 },

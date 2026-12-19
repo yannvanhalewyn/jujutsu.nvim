@@ -27,7 +27,7 @@ return {
     eq(capture(function() M.diff_presets.difftastic(M.diff_target_for_changes(many)) end), { "Difft a1 | b2" })
   end,
   ["diffview opens the range"] = function()
-    eq(capture(function() M.diff_presets.diffview(M.diff_target_for_changes(many)) end), { "DiffviewOpen a1~1...b2" })
+    eq(capture(function() M.diff_presets.diffview(M.diff_target_for_changes(many)) end), { "DiffviewOpen a1~1..b2" })
   end,
   ["codediff opens the range"] = function()
     eq(capture(function() M.diff_presets.codediff(M.diff_target_for_changes(one)) end), { "CodeDiff a1~1 a1" })

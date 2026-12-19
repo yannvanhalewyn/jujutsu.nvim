@@ -72,6 +72,56 @@ M.get_changes = function(revset, callback)
   )
 end
 
+--- @class JJCursorChange
+--- @field change_id string Shortest change ID, at least 8 characters
+--- @field commit_sha string Full commit SHA
+--- @field description string First line of the description
+--- @field is_working_copy boolean Whether it is this workspace's `@`
+
+--- Get one change with its working-copy flag
+--- @param rev string Revision resolving to a single commit
+--- @param callback fun(change: JJCursorChange?) Called with nil unless `rev` is exactly one commit
+M.get_change = function(rev, callback)
+  local template = 'change_id.shortest(8) ++ "\\t" ++ commit_id ++ "\\t" '
+    .. '++ if(current_working_copy, "@", "-") ++ "\\t" ++ description.first_line() ++ "\\n"'
+  run_jj_command(
+    { "jj", "log", "--no-graph", "-r", rev, "-T", template },
+    function(result)
+      local lines = vim.split(result.stdout or "", "\n", { trimempty = true })
+      if #lines ~= 1 then
+        callback(nil)
+        return
+      end
+      local change_id, commit_sha, wc, description = lines[1]:match("^(.-)\t(.-)\t(.-)\t(.*)$")
+      callback({
+        change_id = change_id,
+        commit_sha = commit_sha,
+        description = description,
+        is_working_copy = wc == "@",
+      })
+    end,
+    function(result)
+      vim.notify("Failed to get change: " .. (result.stderr or ""), vim.log.levels.ERROR)
+    end
+  )
+end
+
+--- Resolve a revset to its full commit ids
+--- @param revset string
+--- @param on_success fun(commit_shas: string[])
+--- @param on_error fun(message: string) Called with jj's own error message
+M.resolve_commits = function(revset, on_success, on_error)
+  run_jj_command(
+    { "jj", "log", "--no-graph", "-r", revset, "-T", 'commit_id ++ "\n"' },
+    function(result)
+      on_success(vim.split(result.stdout or "", "\n", { trimempty = true }))
+    end,
+    function(result)
+      on_error(vim.trim(result.stderr or ""))
+    end
+  )
+end
+
 --- Get changes by their IDs
 --- @param change_ids string[] Array of change IDs
 --- @param callback fun(changes: JJChange[]) Callback with array of changes
@@ -115,6 +165,18 @@ M.extract_change_id =  function(line)
   end
 
   return change_id
+end
+
+--- Extract the commit ID ending a log header line
+--- Format: "○  uvykpuku yann@x.com 2026-12-19 14:17:03 my-bookmark 3d7cd003"
+--- @param line string Line from jj log output
+--- @return string? commit_id The (shortened) commit ID, or nil if not found
+M.extract_commit_id = function(line)
+  local commit_id = strip_ansi(line):match("%s(%x+)%s*$")
+  if commit_id and #commit_id >= 8 then
+    return commit_id
+  end
+  return nil
 end
 
 --- Check if two, possibly shortened change IDs, represent the same change

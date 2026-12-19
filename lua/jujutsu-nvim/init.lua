@@ -12,6 +12,7 @@ local jj = require("jujutsu-nvim.jujutsu")
 local u = require("jujutsu-nvim.utils")
 local help_window = require("jujutsu-nvim.help_window")
 local log_view = require("jujutsu-nvim.log_view")
+local branch_diff = require("jujutsu-nvim.branch_diff")
 
 local M = {}
 
@@ -59,6 +60,7 @@ local default_config = {
     q = { cmd = "quit", desc = "Close window" },
     R = { cmd = "refresh", desc = "Refresh log view" },
     ["<CR>"] = { cmd = "open_diff", desc = "Open diff (commit or file)" },
+    D = { cmd = "diff_branch", desc = "Diff a branch against a base" },
     ["<Tab>"] = { cmd = "toggle_inline_files", desc = "Toggle changed files for this commit" },
     ["o"] = { cmd = "open_file_at_cursor", desc = "Open working-copy file under cursor" },
     gf = { cmd = "open_file_at_revision", desc = "Open file under cursor as of its change" },
@@ -116,7 +118,7 @@ M.diff_presets = {
   end,
 
   diffview = function(target)
-    vim.cmd(string.format("DiffviewOpen %s...%s", target.from_sha, target.to_sha))
+    vim.cmd(string.format("DiffviewOpen %s..%s", target.from_sha, target.to_sha))
   end,
 
   codediff = function(target)
@@ -128,18 +130,23 @@ M.diff_presets = {
   end,
 }
 
+-- Presets reading `from_sha`/`to_sha`; the others only need the revset
+local presets_needing_shas = { diffview = true, codediff = true }
+
+--- @return fun(target: JJDiffTarget) viewer
+--- @return boolean needs_shas
 local function get_diff_viewer()
   local preset = M.config.diff_preset
 
   local viewer = M.diff_presets[preset]
   if viewer then
-    return viewer
+    return viewer, presets_needing_shas[preset] == true
   else
     vim.notify(
       string.format("Unknown diff viewer preset: '%s'. Using 'none'.", preset),
       vim.log.levels.WARN
     )
-    return M.diff_presets.none
+    return M.diff_presets.none, false
   end
 end
 
@@ -198,15 +205,14 @@ end
 -- Interacting with the log buffer
 --------------------------------------------------------------------------------
 
---- Extracts the change ID of the change at cursor, and when valid calls the
---- operation with it. If the cursor is on a description or file line (within
---- an expanded commit), walks upward to find the enclosing commit header.
---- @param operation fun(change_id: string) Function to call with the change ID
-M.with_change_at_cursor = function(operation)
+--- Finds the header line of the change at cursor, walking upward from
+--- description or file lines.
+--- @return string? line The header line
+--- @return string? change_id The change ID on it
+local function change_line_at_cursor()
   local buf = M.state.log_buffer
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
-    vim.notify("Could not find change ID on current line", vim.log.levels.WARN)
-    return
+    return nil, nil
   end
 
   local cur_line = vim.api.nvim_win_get_cursor(0)[1]
@@ -215,13 +221,24 @@ M.with_change_at_cursor = function(operation)
     if line then
       local change_id = jj.extract_change_id(line)
       if change_id and #change_id >= 4 then
-        operation(change_id)
-        return
+        return line, change_id
       end
     end
   end
+  return nil, nil
+end
 
-  vim.notify("Could not find change ID on current line", vim.log.levels.WARN)
+--- Extracts the change ID of the change at cursor, and when valid calls the
+--- operation with it. If the cursor is on a description or file line (within
+--- an expanded commit), walks upward to find the enclosing commit header.
+--- @param operation fun(change_id: string) Function to call with the change ID
+M.with_change_at_cursor = function(operation)
+  local _, change_id = change_line_at_cursor()
+  if change_id then
+    operation(change_id)
+  else
+    vim.notify("Could not find change ID on current line", vim.log.levels.WARN)
+  end
 end
 
 --- @class SelectChangeOpts
@@ -874,6 +891,25 @@ local function open_diff_for_changes()
   end
 end
 
+--- Diffs a branch against a base, starting from the change at cursor.
+--- Selections are ignored.
+local function diff_branch()
+  local function pick(cursor)
+    branch_diff.pick({ cursor = cursor }, function(branch, base)
+      local viewer, needs_shas = get_diff_viewer()
+      branch_diff.open(branch.ref, base.ref, viewer, needs_shas)
+    end)
+  end
+
+  local line, change_id = change_line_at_cursor()
+  if not line then
+    pick(nil)
+    return
+  end
+  -- The commit id pins a divergent change to the commit on the line
+  jj.get_change(jj.extract_commit_id(line) or change_id, pick)
+end
+
 -- <CR> dispatcher: on a file line, open native diff for that file; otherwise
 -- fall back to the configured whole-change diff viewer.
 local function on_enter()
@@ -1195,6 +1231,7 @@ local actions = {
   ["switch_diff_viewer"] = switch_diff_viewer,
   ["show_global_flags"] = show_global_flags_menu,
   ["open_diff"] = on_enter,
+  ["diff_branch"] = diff_branch,
   ["toggle_inline_files"] = function()
     log_view.toggle_at_cursor(M.state.log_buffer, M.state.log_window)
     update_selection_display()
