@@ -336,6 +336,39 @@ M.list_bookmarks = function(on_success, on_error)
   )
 end
 
+--- @class JJGraphNode
+--- @field parents string[] Parent commit ids, first parent first
+--- @field bookmarks string[] Names of the local bookmarks on it
+
+--- @alias JJGraph table<string, JJGraphNode> Nodes by commit id
+
+local graph_template = 'commit_id ++ "\\t" ++ parents.map(|c| c.commit_id()).join(" ") ++ "\\t" '
+  .. '++ local_bookmarks.map(|b| b.name()).join(" ") ++ "\\n"'
+
+--- Read the commits of a revset, each with its parents and local bookmarks
+--- @param revset string
+--- @param on_success fun(graph: JJGraph)
+--- @param on_error fun(message: string) Called with jj's own error message
+M.read_graph = function(revset, on_success, on_error)
+  run_jj_command(
+    { "jj", "log", "--no-graph", "-r", revset, "-T", graph_template },
+    function(result)
+      local graph = {}
+      for _, line in ipairs(vim.split(result.stdout or "", "\n", { trimempty = true })) do
+        local commit_sha, parents, bookmarks = line:match("^(.-)\t(.-)\t(.*)$")
+        graph[commit_sha] = {
+          parents = vim.split(parents, " ", { trimempty = true }),
+          bookmarks = vim.split(bookmarks, " ", { trimempty = true }),
+        }
+      end
+      on_success(graph)
+    end,
+    function(result)
+      on_error(vim.trim(result.stderr or ""))
+    end
+  )
+end
+
 M.create_bookmark = function(bookmark_name, change_id, on_success)
   run_jj_command(
     { "jj", "bookmark", "create", bookmark_name, "-r", change_id },

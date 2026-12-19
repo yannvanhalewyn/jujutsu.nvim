@@ -9,6 +9,7 @@ local M = {}
 --- @field cursor JJCursorChange? The change at the cursor, if any
 --- @field bookmarks JJBookmark[]? All bookmarks, in `jj bookmark list` order
 --- @field log_changes JJCursorChange[]? The changes of the log's current revset, in log order
+--- @field graph JJGraph? The commits between trunk and the bookmarks plus the cursor change
 
 --- @class JJBranchDiffOption
 --- @field label string Text shown in the picker
@@ -108,23 +109,104 @@ local function log_change_option(change, cursor)
   }
 end
 
+--- Whether `ancestor` is an ancestor of `commit_sha` within the graph
+--- @param graph JJGraph
+--- @param ancestor string
+--- @param commit_sha string
+--- @return boolean
+local function is_ancestor(graph, ancestor, commit_sha)
+  local stack, visited = { commit_sha }, {}
+  while #stack > 0 do
+    local sha = table.remove(stack)
+    if sha == ancestor then return true end
+    local node = graph[sha]
+    if node and not visited[sha] then
+      visited[sha] = true
+      vim.list_extend(stack, node.parents)
+    end
+  end
+  return false
+end
+
+--- The commits `commit_sha` stacks on: walking its ancestors breadth first, each
+--- path stops at its first commit carrying a local bookmark, or ends with nothing
+--- outside the graph. Any found commit that is an ancestor of another is dropped.
+--- @param graph JJGraph
+--- @param commit_sha string
+--- @return string[] Commit ids, nearest first, first parents before later ones
+M.parent_commits = function(graph, commit_sha)
+  local start = graph[commit_sha]
+  if not start then return {} end
+  local queue, head, visited, found = vim.list_slice(start.parents), 1, {}, {}
+  while head <= #queue do
+    local sha = queue[head]
+    head = head + 1
+    local node = graph[sha]
+    if node and not visited[sha] then
+      visited[sha] = true
+      if #node.bookmarks > 0 then
+        table.insert(found, sha)
+      else
+        vim.list_extend(queue, node.parents)
+      end
+    end
+  end
+  return vim.tbl_filter(function(sha)
+    for _, other in ipairs(found) do
+      if other ~= sha and is_ancestor(graph, sha, other) then return false end
+    end
+    return true
+  end, found)
+end
+
+--- The groups on the commits `commit_sha` stacks on, as a list in parent order
+--- and as a set
+--- @param ctx JJBranchDiffContext
+--- @param groups JJBookmarkGroup[]
+--- @param commit_sha string?
+--- @return JJBookmarkGroup[], table<JJBookmarkGroup, true>
+local function parent_groups(ctx, groups, commit_sha)
+  local parents, is_parent = {}, {}
+  if not (commit_sha and ctx.graph) then return parents, is_parent end
+  local by_commit = {}
+  for _, group in ipairs(groups) do
+    by_commit[group.commit_sha] = group
+  end
+  for _, sha in ipairs(M.parent_commits(ctx.graph, commit_sha)) do
+    local group = by_commit[sha]
+    if group then
+      table.insert(parents, group)
+      is_parent[group] = true
+    end
+  end
+  return parents, is_parent
+end
+
+--- @param groups JJBookmarkGroup[]
+--- @return JJBranchDiffOption[]
+local function parent_options(groups)
+  return vim.tbl_map(function(group) return group_option(group, "(parent)") end, groups)
+end
+
 --- Options of the branch picker, most likely first
 --- @param ctx JJBranchDiffContext
 --- @return JJBranchDiffOption[]
 M.branch_options = function(ctx)
   local groups = M.bookmark_groups(ctx.bookmarks or {})
   local cursor_sha = ctx.cursor and ctx.cursor.commit_sha
+  local parents, is_parent = parent_groups(ctx, groups, cursor_sha)
   local options, rest = {}, {}
   for _, group in ipairs(groups) do
     if group.commit_sha == cursor_sha then
       table.insert(options, group_option(group, "(current change)"))
-    else
+    elseif not is_parent[group] then
       table.insert(rest, group_option(group))
     end
   end
   if ctx.cursor and #options == 0 then
     table.insert(options, current_change_option(ctx.cursor))
   end
+  vim.list_extend(options, parent_options(parents))
   return vim.list_extend(options, rest)
 end
 
@@ -133,11 +215,12 @@ end
 --- @param branch JJBranchDiffOption
 --- @return JJBranchDiffOption[]
 M.base_options = function(ctx, branch)
-  local options = {
-    { label = "trunk()", ref = "trunk()", name = "trunk()" },
-  }
-  for _, group in ipairs(M.bookmark_groups(ctx.bookmarks or {})) do
-    if group.commit_sha ~= branch.commit_sha then
+  local groups = M.bookmark_groups(ctx.bookmarks or {})
+  local parents, is_parent = parent_groups(ctx, groups, branch.commit_sha)
+  local options = parent_options(parents)
+  table.insert(options, { label = "trunk()", ref = "trunk()", name = "trunk()" })
+  for _, group in ipairs(groups) do
+    if group.commit_sha ~= branch.commit_sha and not is_parent[group] then
       table.insert(options, group_option(group))
     end
   end
@@ -157,10 +240,15 @@ end
 --- @param log_revset string? The log view's revset; nil for `jj log`'s default one
 --- @param callback fun(ctx: JJBranchDiffContext)
 M.read_context = function(cursor, log_revset, callback)
+  local heads = cursor and "bookmarks() | " .. cursor.commit_sha or "bookmarks()"
   jj.list_bookmarks(function(bookmarks)
-    jj.get_log_changes(log_revset, function(log_changes)
-      callback({ cursor = cursor, bookmarks = bookmarks, log_changes = log_changes })
-    end, notify_error)
+    jj.read_graph("trunk()..(" .. heads .. ")", function(graph)
+      jj.get_log_changes(log_revset, function(log_changes)
+        callback({ cursor = cursor, bookmarks = bookmarks, log_changes = log_changes, graph = graph })
+      end, notify_error)
+    end, function(message)
+      notify_error("Failed to read the graph: " .. message)
+    end)
   end, function(message)
     notify_error("Failed to read bookmarks: " .. message)
   end)

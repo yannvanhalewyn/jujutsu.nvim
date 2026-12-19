@@ -115,6 +115,48 @@ local function capture_viewer()
   return targets, function(target) table.insert(targets, target) end
 end
 
+--- A graph from `{ id = { parents, bookmarks } }`; ids are single letters, made
+--- full commit ids. Parents not listed are outside the graph (at or below trunk).
+local function graph(nodes)
+  local g = {}
+  for id, node in pairs(nodes) do
+    g[id:rep(40)] = {
+      parents = vim.tbl_map(function(p) return p:rep(40) end, node[1]),
+      bookmarks = node[2] or {},
+    }
+  end
+  return g
+end
+
+--- The found commits, back to their single letter
+local function parents_of(g, id)
+  return vim.tbl_map(function(sha) return sha:sub(1, 1) end, branch_diff.parent_commits(g, id:rep(40)))
+end
+
+--- Runs `fn` in a temp repo with a bare `origin` it pushes to; `main` is pushed
+--- first, so it is trunk.
+local function in_pushed_repo(fn)
+  in_temp_dir(function(run, sha, dir)
+    vim.system({ "git", "init", "--bare", "-q", dir .. "/origin.git" }):wait()
+    vim.fn.mkdir(dir .. "/repo", "p")
+    vim.fn.chdir(dir .. "/repo")
+    run("git", "init", "--colocate", ".")
+    run("git", "remote", "add", "origin", dir .. "/origin.git")
+    run("describe", "-m", "main")
+    run("bookmark", "create", "main", "-r", "@")
+    run("git", "push", "-b", "main")
+    fn(run, sha)
+  end)
+end
+
+--- Reads the context with the cursor on `rev`, as `D` does
+local function context_at(rev)
+  local cursor, ctx
+  jj.get_change(rev, function(ch) cursor = ch end)
+  branch_diff.read_context(cursor, nil, function(c) ctx = c end)
+  return ctx
+end
+
 local function capture_notify(fn)
   local notes, orig = {}, vim.notify
   vim.notify = function(msg, level) table.insert(notes, { msg = msg, level = level }) end
@@ -424,6 +466,200 @@ return {
       end)
       eq({ #seen.prompts, #seen.notes }, { 0, 1 })
       assert(seen.notes[1]:find("no jj repo", 1, true), seen.notes[1])
+    end)
+  end,
+
+  -- The spec's "Parent bookmarks" table, with trunk() at `main` (outside the graph)
+
+  ["a stacked branch's parent is the bookmark below it"] = function()
+    local g = graph({ a = { { "m" } }, b = { { "a" }, { "feat-1" } }, c = { { "b" } },
+      d = { { "c" }, { "feat-2" } } })
+    eq(parents_of(g, "d"), { "b" })
+  end,
+
+  ["a branch on trunk has no parent bookmarks"] = function()
+    local g = graph({ a = { { "m" } }, b = { { "a" }, { "feat-1" } }, c = { { "b" } },
+      d = { { "c" }, { "feat-2" } } })
+    eq(parents_of(g, "b"), {})
+  end,
+
+  ["a path stops at its first bookmarked commit"] = function()
+    local g = graph({ a = { { "m" }, { "feat-1" } }, x = { { "a" }, { "feat-2" } },
+      y = { { "x" }, { "feat-3" } } })
+    eq(parents_of(g, "y"), { "x" })
+  end,
+
+  ["a merge of two branches has both as parents, the first parent's first"] = function()
+    local g = graph({ a = { { "m" }, { "feat-a" } }, b = { { "m" }, { "feat-b" } },
+      c = { { "b", "a" } } })
+    eq(parents_of(g, "c"), { "b", "a" })
+    g = graph({ a = { { "m" }, { "feat-a" } }, b = { { "m" }, { "feat-b" } },
+      c = { { "a", "b" } } })
+    eq(parents_of(g, "c"), { "a", "b" })
+  end,
+
+  ["a merge where one branch is built on the other has only the nearer one"] = function()
+    local g = graph({ a = { { "m" }, { "feat-a" } }, b = { { "a" }, { "feat-b" } },
+      c = { { "a", "b" } } })
+    eq(parents_of(g, "c"), { "b" })
+  end,
+
+  ["nearer bookmarks come before farther ones"] = function()
+    -- c's first parent reaches feat-a two commits down, its second feat-b right away
+    local g = graph({ a = { { "m" }, { "feat-a" } }, x = { { "a" } }, b = { { "m" }, { "feat-b" } },
+      c = { { "x", "b" } } })
+    eq(parents_of(g, "c"), { "b", "a" })
+  end,
+
+  ["a commit outside the graph has no parent bookmarks"] = function()
+    eq(parents_of(graph({ a = { { "m" }, { "feat-a" } } }), "z"), {})
+  end,
+
+  ["a remote bookmark behind its local one is not its parent"] = function()
+    local g = graph({ a = { { "m" } }, b = { { "a" }, { "feature" } } })
+    local listed = {
+      { name = "feature", commit_sha = B, description = "new" },
+      { name = "feature", remote = "origin", commit_sha = A, description = "old" },
+    }
+    local ctx = { bookmarks = listed, graph = g, cursor = vim.tbl_extend("force", cursor, { commit_sha = B }) }
+    local branch = branch_diff.branch_options(ctx)[1]
+    eq(labels(branch_diff.branch_options(ctx)), {
+      "feature (current change)  bbbbbbbb  new",
+      "feature@origin  aaaaaaaa  old",
+    })
+    eq(labels(branch_diff.base_options(ctx, branch)), { "trunk()", "feature@origin  aaaaaaaa  old" })
+  end,
+
+  ["parent bookmarks follow the current change in the branch picker, nearest first"] = function()
+    -- a(feat-1 feat-1@origin) ← b(feat-2) ← the cursor
+    local g = graph({ a = { { "m" }, { "feat-1" } }, b = { { "a" }, { "feat-2" } },
+      ["1"] = { { "b" } } })
+    local listed = {
+      { name = "feat-1", commit_sha = A, description = "Add feat 1" },
+      { name = "feat-1", remote = "origin", commit_sha = A, description = "Add feat 1" },
+      { name = "feat-2", commit_sha = B, description = "Add feat 2" },
+      { name = "main", commit_sha = M, description = "" },
+    }
+    local at = vim.tbl_extend("force", cursor, { commit_sha = ("1"):rep(40) })
+    eq(labels(branch_diff.branch_options({ cursor = at, bookmarks = listed, graph = g })), {
+      "kxqpmzry (current change)  11111111  Add branch diff",
+      "feat-2 (parent)  bbbbbbbb  Add feat 2",
+      "feat-1 feat-1@origin  aaaaaaaa  Add feat 1",
+      "main  eeeeeeee  (no description set)",
+    })
+  end,
+
+  ["the base picker puts the branch's parents before trunk() and leaves them out below"] = function()
+    local g = graph({ a = { { "m" }, { "feat-a" } }, b = { { "m" }, { "feat-b" } },
+      c = { { "a", "b" }, { "merged" } } })
+    local listed = {
+      { name = "feat-b", commit_sha = B, description = "b" },
+      { name = "main", commit_sha = M, description = "m" },
+      { name = "merged", commit_sha = ("c"):rep(40), description = "c" },
+      { name = "feat-a", commit_sha = A, description = "a" },
+    }
+    local ctx = { bookmarks = listed, graph = g }
+    local branch = branch_diff.branch_options(ctx)[3]
+    eq(branch.ref, "merged")
+    local options = branch_diff.base_options(ctx, branch)
+    eq(labels(options), {
+      "feat-a (parent)  aaaaaaaa  a",
+      "feat-b (parent)  bbbbbbbb  b",
+      "trunk()",
+      "main  eeeeeeee  m",
+    })
+    eq(options[1].ref, "feat-a")
+  end,
+
+  ["the graph is read between trunk and the bookmarks plus the cursor change"] = function()
+    in_pushed_repo(function(run, sha)
+      run("new", "main", "-m", "a")
+      run("bookmark", "create", "feat-a", "-r", "@")
+      run("new", "main", "-m", "b")
+      run("new", "-m", "c")
+      local g
+      jj.read_graph("trunk()..(bookmarks() | " .. sha("@") .. ")", function(gr) g = gr end, error)
+      eq(g, {
+        [sha("feat-a")] = { parents = { sha("main") }, bookmarks = { "feat-a" } },
+        [sha("@-")] = { parents = { sha("main") }, bookmarks = {} },
+        [sha("@")] = { parents = { sha("@-") }, bookmarks = {} },
+      })
+      local c = sha("@")
+      run("new", "feat-a", "@", "-m", "merge")
+      jj.read_graph("trunk()..@", function(gr) g = gr end, error)
+      eq(g[sha("@")].parents, { sha("feat-a"), c })
+    end)
+  end,
+
+  ["a failure to read the graph is reported and no picker opens"] = function()
+    in_pushed_repo(function()
+      local orig = jj.read_graph
+      jj.read_graph = function(_, _, on_error) on_error("boom") end
+      local seen = with_pickers({}, function()
+        branch_diff.read_context(cursor, nil, function() error("no picker") end)
+      end)
+      jj.read_graph = orig
+      eq({ #seen.prompts, seen.notes }, { 0, { "Failed to read the graph: boom" } })
+    end)
+  end,
+
+  -- The spec's manual testing, steps 1 to 5: main ← feat-1 ← feat-2, feat-1
+  -- pushed and in sync, feat-2 with unpushed work on top of feat-2@origin
+
+  ["manual testing steps 1 to 5"] = function()
+    in_pushed_repo(function(run, sha)
+      run("new", "main", "-m", "one")
+      vim.fn.writefile({ "1" }, "one")
+      run("bookmark", "create", "feat-1", "-r", "@")
+      run("new", "-m", "two")
+      vim.fn.writefile({ "2" }, "two")
+      run("bookmark", "create", "feat-2", "-r", "@")
+      run("git", "push", "-b", "feat-1", "-b", "feat-2")
+      run("new", "feat-2", "-m", "three")
+      vim.fn.writefile({ "3" }, "three")
+      run("bookmark", "set", "feat-2", "-r", "@")
+      local f1, f2, f2_old = sha("feat-1"), sha("feat-2"), sha("feat-2@origin")
+
+      -- 1. Cursor on feat-2
+      local ctx = context_at("feat-2")
+      local options = branch_diff.branch_options(ctx)
+      eq(labels(options)[1], "feat-2 (current change)  " .. f2:sub(1, 8) .. "  three")
+      eq(labels(options)[2], "feat-1 feat-1@origin (parent)  " .. f1:sub(1, 8) .. "  one")
+
+      -- 2. Pick feat-2: feat-1 then trunk(), feat-2@origin further down, not a parent
+      local bases = branch_diff.base_options(ctx, options[1])
+      local base_labels = labels(bases)
+      eq({ base_labels[1], base_labels[2] },
+        { "feat-1 feat-1@origin (parent)  " .. f1:sub(1, 8) .. "  one", "trunk()" })
+      assert(vim.tbl_contains(base_labels, "feat-2@origin  " .. f2_old:sub(1, 8) .. "  two"),
+        vim.inspect(base_labels))
+
+      -- 3. Pick the parent: only the changes above feat-1
+      local targets, viewer = capture_viewer()
+      branch_diff.open(options[1].ref, bases[1].ref, viewer, true)
+      eq({ targets[1].from_sha, targets[1].to_sha }, { f1, f2 })
+      local above = vim.split(run("log", "--no-graph", "-r", targets[1].revset, "-T", 'commit_id ++ "\n"'), "\n")
+      eq(above, { f2, f2_old })
+
+      -- 4. Cursor on a change without bookmarks above feat-2
+      run("new", "feat-2", "-m", "four")
+      ctx = context_at("@")
+      options = branch_diff.branch_options(ctx)
+      eq(labels(options)[2], "feat-2 (parent)  " .. f2:sub(1, 8) .. "  three")
+      eq(options[1].ref, sha("@"))
+
+      -- 5. Cursor on a merge of two bookmarked branches
+      run("new", "main", "-m", "side")
+      run("bookmark", "create", "side", "-r", "@")
+      run("new", "feat-2", "side", "-m", "merge")
+      ctx = context_at("@")
+      options = branch_diff.branch_options(ctx)
+      eq({ labels(options)[2], labels(options)[3] }, {
+        "feat-2 (parent)  " .. f2:sub(1, 8) .. "  three",
+        "side (parent)  " .. sha("side"):sub(1, 8) .. "  side",
+      })
+      local refs = vim.tbl_map(function(o) return o.ref end, options)
+      eq(#refs, #vim.tbl_keys(vim.iter(refs):fold({}, function(set, r) set[r] = true return set end)))
     end)
   end,
 
