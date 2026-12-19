@@ -91,31 +91,36 @@ local default_config = {
 
 M.config = vim.deepcopy(default_config)
 
-local diff_presets = {
-  difftastic = function(changes)
-    -- Use commit SHAs instead of change IDs to avoid issues with divergent changes
-    local commit_shas = vim.tbl_map(function(c)
-      return c.commit_sha end,
-      changes
-    )
-    vim.cmd("Difft " .. jj.make_revset(commit_shas))
+--- @class JJDiffTarget
+--- @field revset string Revset covering the changes to diff
+--- @field from_sha string Commit the range starts from (exclusive base)
+--- @field to_sha string Commit the range ends at (inclusive)
+
+--- Builds a diff target from changes in chronological order (oldest to newest).
+--- Uses commit SHAs instead of change IDs to avoid issues with divergent changes.
+--- @param changes JJChange[]
+--- @return JJDiffTarget
+M.diff_target_for_changes = function(changes)
+  local commit_shas = vim.tbl_map(function(c) return c.commit_sha end, changes)
+  return {
+    revset = jj.make_revset(commit_shas),
+    from_sha = changes[1].commit_sha .. "~1",
+    to_sha = changes[#changes].commit_sha,
+  }
+end
+
+--- @type table<string, fun(target: JJDiffTarget)>
+M.diff_presets = {
+  difftastic = function(target)
+    vim.cmd("Difft " .. target.revset)
   end,
 
-  diffview = function(changes)
-    if #changes == 1 then
-      vim.cmd(string.format("DiffviewOpen %s^!", changes[1].commit_sha))
-    else
-      vim.cmd(string.format("DiffviewOpen %s...%s", changes[1].commit_sha .. "~1", changes[#changes].commit_sha))
-    end
+  diffview = function(target)
+    vim.cmd(string.format("DiffviewOpen %s...%s", target.from_sha, target.to_sha))
   end,
 
-  codediff = function(changes)
-    if #changes == 1 then
-      -- Diff with parent change
-        vim.cmd(string.format("CodeDiff %s %s", changes[1].commit_sha .. "~1", changes[1].commit_sha))
-    else
-      vim.cmd(string.format("CodeDiff %s %s", changes[1].commit_sha .. "~1", changes[#changes].commit_sha))
-    end
+  codediff = function(target)
+    vim.cmd(string.format("CodeDiff %s %s", target.from_sha, target.to_sha))
   end,
 
   none = function(_)
@@ -126,7 +131,7 @@ local diff_presets = {
 local function get_diff_viewer()
   local preset = M.config.diff_preset
 
-  local viewer = diff_presets[preset]
+  local viewer = M.diff_presets[preset]
   if viewer then
     return viewer
   else
@@ -134,7 +139,7 @@ local function get_diff_viewer()
       string.format("Unknown diff viewer preset: '%s'. Using 'none'.", preset),
       vim.log.levels.WARN
     )
-    return diff_presets.none
+    return M.diff_presets.none
   end
 end
 
@@ -849,17 +854,20 @@ end
 
 local function open_diff_for_changes()
   local viewer = get_diff_viewer()
+  local function open(changes)
+    viewer(M.diff_target_for_changes(changes))
+  end
   if #get_selected_ids() > 0 then
-    get_ordered_selected_changes(viewer)
+    get_ordered_selected_changes(open)
   else
     M.with_change_at_cursor(function(change_id)
       handle_divergent_change(change_id, function(items, is_commit_data)
         if is_commit_data then
-          -- Items are already JJChange objects, pass directly to viewer
-          viewer(items)
+          -- Items are already JJChange objects
+          open(items)
         else
           -- Items are change IDs, need to fetch the changes first
-          jj.get_changes_by_ids(items, viewer)
+          jj.get_changes_by_ids(items, open)
         end
       end)
     end)
